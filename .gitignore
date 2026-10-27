@@ -1,0 +1,19 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+
+# Dataset — do not commit; see README for download instructions
+# data/INGRES_Averaged_Groundwater_Dataset.csv
+
+# Trained model (large binary — regenerate with: python train.py)
+results/groundwater_random_forest.pkl
+
+# Environment
+.env
+
+# Test artefacts
+.pytest_cache/
+tests/__pycache__/
