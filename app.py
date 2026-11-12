@@ -1,1075 +1,1463 @@
-import streamlit as st
-import pandas as pd
+"""
+INGRES Groundwater Extraction Risk Dashboard & Multi-Page Web App.
+
+Key features:
+  - Single-page Landing Dashboard (`/` or `?page=dashboard`) with portal cards
+    that open separate pages (`?page=classifier`, `?page=analytics`,
+    `?page=performance`, `?page=methodology`).
+  - Political & Region Boundary Map of India where ONLY dataset regions (or
+    the actively searched/selected region) are colored, with distinct 1.8px–3.5px
+    region boundaries so whole states are never painted as a flat block.
+  - Interactive Map Click Pop-Up: clicking any region on the map immediately
+    opens a Modal Pop-Up (`@st.dialog`) and info card with all CGWB parameters
+    and live ML prediction for that clicked region.
+"""
+from pathlib import Path
 import joblib
+import numpy as np
+import pandas as pd
+import streamlit as st
 
+from src.chatbot import (
+    ENV_FILE_PATH,
+    answer_groundwater_query,
+    get_configured_api_key,
+    save_api_key_to_env,
+)
+from src.india_map import (
+    RISK_BADGE_THEME,
+    RISK_COLORS,
+    attach_district_coordinates,
+    build_india_risk_map,
+    load_india_geojson,
+)
+from src.preprocessing import (
+    FEATURE_COLUMNS,
+    LEAKY_COLUMNS,
+    NUMERICAL_FEATURES,
+    RISK_CATEGORIES,
+    STAGE_COLUMN,
+    TARGET_COLUMN,
+    load_raw_dataset,
+)
 
-# ============================================================
-# PAGE CONFIGURATION
-# ============================================================
+PROJECT_ROOT = Path(__file__).parent.resolve()
+FAVICON_PATH = PROJECT_ROOT / "assets" / "favicon.svg"
+MODEL_PATH = PROJECT_ROOT / "results" / "groundwater_random_forest.pkl"
+RESULTS_CSV_PATH = PROJECT_ROOT / "results" / "model_results.csv"
+IMPORTANCE_CSV_PATH = PROJECT_ROOT / "results" / "feature_importance.csv"
+
+VALID_PAGES = {
+    "dashboard": "National Groundwater Dashboard",
+    "assistant": "AI Groundwater Assistant",
+    "classifier": "District Risk Classifier",
+    "analytics": "District Explorer & Data Table",
+    "performance": "Model Performance Audit",
+    "methodology": "Methodology & Data Sources",
+}
+
+query_params = st.query_params
+requested_page = query_params.get("page", "dashboard").lower()
+active_title = VALID_PAGES.get(requested_page, "404 Page Not Found")
 
 st.set_page_config(
-    page_title="Groundwater Availability Predictor",
-    page_icon=None,
-    layout="wide"
+    page_title=f"{active_title} | INGRES Groundwater Risk Portal (CGWB India)",
+    page_icon=str(FAVICON_PATH) if FAVICON_PATH.exists() else None,
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+# ============================================================
+# META DESCRIPTIONS & RESPONSIVE EDITORIAL CSS
+# ============================================================
+st.markdown(
+    """
+    <meta name="description" content="Interactive India District-Level Groundwater Extraction Risk Dashboard and Machine Learning Classifier using CGWB INGRES data.">
+    <meta name="keywords" content="INGRES, CGWB, India district groundwater map, Lucknow groundwater, Safe Semi-Critical Critical Over-Exploited">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
+    <style>
+        /*Checklist #1 & #13: Prevent horizontal scroll WITHOUT trapping vertical wheel scroll in corners */
+        html, body {
+            overflow-x: clip !important;
+            overflow-y: auto !important;
+            background-color: #FAF8F5 !important;
+            color: #1C1917 !important;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        }
+
+        [data-testid="stAppViewContainer"], .stApp, .main {
+            overflow-x: clip !important;
+            overflow-y: visible !important;
+            background-color: #FAF8F5 !important;
+            color: #1C1917 !important;
+        }
+
+        /* Remove Streamlit's top header overlay that was slicing off the top half of the nav bar */
+        header[data-testid="stHeader"] {
+            background: transparent !important;
+            height: 0px !important;
+            min-height: 0px !important;
+            pointer-events: none !important;
+        }
+
+        [data-testid="stToolbar"] {
+            display: none !important;
+        }
+
+        .block-container, [data-testid="stMainBlockContainer"] {
+            padding-top: 1.5rem !important;
+            padding-bottom: 2.5rem !important;
+            padding-left: 1.75rem !important;
+            padding-right: 1.75rem !important;
+            max-width: 100% !important;
+            width: 100% !important;
+            overflow: visible !important;
+        }
+
+        /* Never truncate Streamlit metric values ("CGWB: Over-Exploited" stays 100% visible) */
+        [data-testid="stMetricValue"], [data-testid="stMetricLabel"] {
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: unset !important;
+            word-break: break-word !important;
+            overflow-wrap: anywhere !important;
+            line-height: 1.25 !important;
+        }
+
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 0.85rem;
+            margin: 0.7rem 0 1.1rem 0;
+            width: 100%;
+        }
+
+        .kpi-card {
+            background-color: #F2EFE9;
+            border: 1px solid #DDD7CD;
+            border-radius: 8px;
+            padding: 0.95rem 1.1rem;
+            box-sizing: border-box;
+            min-width: 0;
+        }
+
+        .kpi-label {
+            font-size: 0.78rem;
+            font-weight: 650;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: #57534E;
+            margin-bottom: 0.3rem;
+        }
+
+        .kpi-value {
+            font-size: 1.4rem;
+            font-weight: 750;
+            color: #1C1917;
+            line-height: 1.25;
+            white-space: normal !important;
+            overflow-wrap: break-word !important;
+            word-break: break-word !important;
+        }
+
+        .kpi-sub {
+            font-size: 0.81rem;
+            color: #57534E;
+            margin-top: 0.22rem;
+        }
+
+        .portal-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 1rem;
+            margin: 0.8rem 0 1.3rem 0;
+        }
+
+        .portal-card {
+            display: block;
+            background-color: #F2EFE9;
+            border: 1px solid #D6CFC2;
+            border-top: 4px solid #2D6A4F;
+            border-radius: 8px;
+            padding: 1.15rem 1.25rem;
+            text-decoration: none !important;
+            color: #1C1917 !important;
+            transition: transform 0.12s ease, border-color 0.12s ease, background-color 0.12s ease;
+        }
+
+        .portal-card:hover {
+            background-color: #EAE5DC;
+            border-color: #2D6A4F;
+            transform: translateY(-2px);
+        }
+
+        .portal-card-title {
+            font-size: 1.08rem;
+            font-weight: 750;
+            color: #1C1917;
+            margin-bottom: 0.35rem;
+        }
+
+        .portal-card-desc {
+            font-size: 0.88rem;
+            color: #57534E;
+            line-height: 1.45;
+            margin-bottom: 0.65rem;
+        }
+
+        .portal-card-cta {
+            font-size: 0.84rem;
+            font-weight: 700;
+            color: #2D6A4F;
+        }
+
+        .editorial-header {
+            background-color: #F2EFE9;
+            border: 1px solid #DDD7CD;
+            border-left: 5px solid #2D6A4F;
+            border-radius: 8px;
+            padding: 1.2rem 1.45rem;
+            margin-bottom: 1rem;
+        }
+
+        .editorial-kicker {
+            font-size: 0.76rem;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: #2D6A4F;
+            margin-bottom: 0.25rem;
+        }
+
+        .editorial-title {
+            font-size: 1.8rem;
+            font-weight: 750;
+            color: #1C1917;
+            line-height: 1.2;
+            margin: 0 0 0.35rem 0;
+            word-wrap: break-word;
+        }
+
+        .editorial-subtitle {
+            font-size: 0.94rem;
+            color: #57534E;
+            line-height: 1.45;
+            margin: 0;
+        }
+
+        .stone-card {
+            background-color: #F2EFE9;
+            border: 1px solid #DDD7CD;
+            border-radius: 8px;
+            padding: 1.1rem 1.25rem;
+            margin-bottom: 1rem;
+        }
+
+        .empty-state-box {
+            background-color: #F5F2EB;
+            border: 1px dashed #C7BFB3;
+            border-radius: 8px;
+            padding: 1.8rem 1.4rem;
+            text-align: center;
+            color: #57534E;
+            margin: 0.9rem 0;
+        }
+
+        .empty-state-title {
+            font-size: 1.08rem;
+            font-weight: 650;
+            color: #1C1917;
+            margin-bottom: 0.3rem;
+        }
+
+        .risk-badge {
+            display: inline-block;
+            padding: 0.42rem 0.9rem;
+            border-radius: 6px;
+            font-weight: 700;
+            font-size: 0.95rem;
+            letter-spacing: 0.01em;
+            line-height: 1.3;
+            white-space: normal;
+            word-break: break-word;
+        }
+
+        .legend-strip {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.55rem;
+            align-items: center;
+            margin: 0.45rem 0 0.7rem 0;
+        }
+
+        .legend-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            font-size: 0.83rem;
+            font-weight: 600;
+            background: #F2EFE9;
+            border: 1px solid #DDD7CD;
+            padding: 0.26rem 0.65rem;
+            border-radius: 999px;
+            color: #1C1917;
+        }
+
+        .legend-dot {
+            width: 11px;
+            height: 11px;
+            border-radius: 3px;
+            display: inline-block;
+            flex-shrink: 0;
+        }
+
+        .resource-links {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.65rem;
+            align-items: center;
+            margin-top: 0.65rem;
+        }
+
+        .resource-links a {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background-color: #FAF8F5;
+            border: 1px solid #C7BFB3;
+            color: #2D6A4F !important;
+            text-decoration: none !important;
+            font-weight: 600;
+            font-size: 0.86rem;
+            line-height: 1.35 !important;
+            min-height: 2.35rem;
+            padding: 0.42rem 0.85rem;
+            border-radius: 6px;
+            box-sizing: border-box;
+        }
+
+        .resource-links a:hover {
+            background-color: #E6F2EC;
+            border-color: #2D6A4F;
+        }
+
+        /* Sub-page top navigation bar container */
+        .subpage-navbar {
+            background-color: #F2EFE9;
+            border: 1px solid #DDD7CD;
+            border-radius: 8px;
+            padding: 0.75rem 1rem;
+            margin-bottom: 1.2rem;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+        }
+
+        .subpage-navbar a.back-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background-color: #2D6A4F !important;
+            color: #FAF8F5 !important;
+            border: 1px solid #1F513A;
+            text-decoration: none !important;
+            font-weight: 650;
+            font-size: 0.9rem;
+            line-height: 1.35 !important;
+            min-height: 2.4rem;
+            padding: 0.45rem 1rem;
+            border-radius: 6px;
+        }
+
+        .subpage-navbar a.back-btn:hover {
+            background-color: #1F513A !important;
+        }
+
+        img, svg, canvas, [data-testid="stDataFrame"], [data-testid="stTable"], [data-testid="stPlotlyChart"] {
+            max-width: 100% !important;
+        }
+
+        .stButton > button[kind="primary"] {
+            background-color: #2D6A4F !important;
+            color: #FAF8F5 !important;
+            border: 1px solid #1F513A !important;
+            border-radius: 6px !important;
+            font-weight: 600 !important;
+        }
+
+        .stButton > button[kind="primary"]:hover {
+            background-color: #1F513A !important;
+        }
+
+        @media (max-width: 768px) {
+            .block-container, [data-testid="stMainBlockContainer"] {
+                padding-left: 0.75rem !important;
+                padding-right: 0.75rem !important;
+                padding-top: 1.2rem !important;
+            }
+            .editorial-header {
+                padding: 0.95rem 1.05rem;
+            }
+            .editorial-title {
+                font-size: 1.35rem;
+            }
+            .kpi-grid, .portal-grid {
+                grid-template-columns: 1fr !important;
+                gap: 0.65rem;
+            }
+            .kpi-value {
+                font-size: 1.25rem;
+            }
+            [data-testid="stHorizontalBlock"] {
+                flex-wrap: wrap !important;
+            }
+            [data-testid="column"] {
+                width: 100% !important;
+                flex: 1 1 100% !important;
+                min-width: 100% !important;
+            }
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
-# ============================================================
-# LOAD MODEL AND DATA
-# ============================================================
-
-@st.cache_resource
-def load_model():
-    return joblib.load(
-        "results/groundwater_random_forest.pkl"
+def render_legend_strip():
+    st.markdown(
+        f"""
+        <div class="legend-strip">
+            <span style="font-size:0.83rem; font-weight:700; color:#57534E;">Region Boundary Color Key:</span>
+            <span class="legend-pill"><span class="legend-dot" style="background:{RISK_COLORS['Safe']};"></span>Safe (&le; 70%) — Blue</span>
+            <span class="legend-pill"><span class="legend-dot" style="background:{RISK_COLORS['Semi-Critical']};"></span>Semi-Critical (70–90%) — Yellow</span>
+            <span class="legend-pill"><span class="legend-dot" style="background:{RISK_COLORS['Critical']};"></span>Critical (90–100%) — Orange</span>
+            <span class="legend-pill"><span class="legend-dot" style="background:{RISK_COLORS['Over-Exploited']};"></span>Over-Exploited (&gt; 100%) — Red</span>
+            <span class="legend-pill"><span class="legend-dot" style="background:{RISK_COLORS['No Data']}; border:1px solid #9CA3AF;"></span>No Dataset Info / Unselected — Uncolored Grey</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
+
+
+# ============================================================
+# LOADERS
+# ============================================================
+@st.cache_resource
+def get_trained_model():
+    if not MODEL_PATH.exists():
+        from src.model import train
+        train(verbose=False)
+    return joblib.load(MODEL_PATH)
 
 
 @st.cache_data
-def load_data():
-    return pd.read_csv(
-        "data/INGRES_Averaged_Groundwater_Dataset.csv"
-    )
+def get_dataset():
+    return load_raw_dataset()
+
+
+@st.cache_data
+def get_geojson():
+    return load_india_geojson()
+
+
+@st.cache_data
+def get_dataset_with_coords():
+    return attach_district_coordinates(get_dataset(), get_geojson())
+
+
+@st.cache_data
+def get_model_results():
+    if RESULTS_CSV_PATH.exists():
+        return pd.read_csv(RESULTS_CSV_PATH)
+    return pd.DataFrame()
+
+
+@st.cache_data
+def get_feature_importances():
+    if IMPORTANCE_CSV_PATH.exists():
+        return pd.read_csv(IMPORTANCE_CSV_PATH)
+    return pd.DataFrame()
 
 
 try:
-    model = load_model()
-    df = load_data()
-
-except Exception as e:
-    st.error(f"Error loading project files: {e}")
+    df = get_dataset_with_coords()
+    geojson_data = get_geojson()
+    model = get_trained_model()
+    results_df = get_model_results()
+    importance_df = get_feature_importances()
+except Exception as load_err:
+    st.error(
+        f"**Failed to initialize application resources:** {load_err}\n\n"
+        "Verify that `data/INGRES_Averaged_Groundwater_Dataset.csv` and `data/india_districts.geojson` exist."
+    )
     st.stop()
 
 
 # ============================================================
-# CUSTOM STYLING
+# INTERACTIVE REGION CLICK POP-UP DIALOG
+# Pops up automatically whenever a user clicks a region on the map!
 # ============================================================
+@st.dialog("Clicked Region — CGWB Groundwater Profile", width="large")
+def show_region_popup(dist_name: str, state_name: str, geo_id: str = ""):
+    matched = df[(df["DISTRICT"].str.lower() == dist_name.lower()) & (df["STATE"].str.lower() == state_name.lower())]
+    if matched.empty and geo_id:
+        matched = df[df["GEO_ID"] == geo_id]
 
-st.markdown(
-    """
-    <style>
+    if matched.empty:
+        st.markdown(
+            f"""
+            <div class="empty-state-box">
+                <div class="empty-state-title">{dist_name} ({state_name})</div>
+                <p>Status: <strong>No Information in INGRES Dataset</strong> (shown in uncolored Grey on the map).</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return
 
-    .main-title {
-        font-size: 42px;
-        font-weight: 700;
-        margin-bottom: 5px;
-    }
+    row = matched.iloc[0]
+    cat = str(row[TARGET_COLUMN])
+    bg_c, fg_c, border_c, badge_txt = RISK_BADGE_THEME.get(cat, RISK_BADGE_THEME["No Data"])
 
-    .subtitle {
-        font-size: 18px;
-        color: #666666;
-        margin-bottom: 25px;
-    }
+    # Also compute live ML prediction for this clicked region
+    input_payload = {col: float(row[col]) for col in NUMERICAL_FEATURES}
+    input_payload["STATE"] = str(row["STATE"])
+    input_df = pd.DataFrame([input_payload])
+    pred_class = str(model.predict(input_df)[0])
+    probs = model.predict_proba(input_df)[0]
+    prob_map = dict(zip(model.classes_, probs))
+    top_conf = prob_map.get(pred_class, 0.0) * 100.0
 
-    .section-title {
-        font-size: 26px;
-        font-weight: 600;
-        margin-top: 15px;
-        margin-bottom: 15px;
-    }
+    st.markdown(
+        f"""
+        <div class="stone-card" style="border-left: 5px solid {border_c}; margin-bottom:0.8rem;">
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.75rem;">
+                <div>
+                    <div class="kpi-label">Region Boundary Coordinates: {row['LAT']:.2f}° N, {row['LON']:.2f}° E</div>
+                    <div style="font-size:1.35rem; font-weight:750; color:#1C1917;">
+                        {row['DISTRICT']}, {row['STATE']}
+                    </div>
+                </div>
+                <span class="risk-badge" style="background-color:{bg_c}; color:{fg_c}; border:1px solid {border_c};">
+                    CGWB: {badge_txt}
+                </span>
+            </div>
+        </div>
 
-    </style>
-    """,
-    unsafe_allow_html=True
-)
-
-
-# ============================================================
-# HEADER
-# ============================================================
-
-st.markdown(
-    '<div class="main-title">'
-    'Groundwater Availability Predictor'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-st.markdown(
-    '<div class="subtitle">'
-    'Machine Learning Based Groundwater Assessment System'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-st.write(
-    "A machine learning system for predicting "
-    "Net Groundwater Availability for Future Use."
-)
-
-
-# ============================================================
-# NAVIGATION
-# ============================================================
-
-tab_prediction, tab_analytics, tab_model, tab_about = st.tabs(
-    [
-        "Prediction",
-        "Analytics",
-        "Model Performance",
-        "About"
-    ]
-)
-
-
-# ============================================================
-# PREDICTION PAGE
-# ============================================================
-
-with tab_prediction:
-
-    st.header("Groundwater Prediction")
-
-    st.write(
-        "Select a location from the dataset. The system will "
-        "automatically retrieve the corresponding groundwater "
-        "and geographical parameters."
+        <div class="kpi-grid">
+            <div class="kpi-card">
+                <div class="kpi-label">Extraction Stage</div>
+                <div class="kpi-value" style="color:{border_c};">{row[STAGE_COLUMN]:,.1f}%</div>
+                <div class="kpi-sub">Official CGWB Assessment</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">ML Model Prediction</div>
+                <div class="kpi-value">{pred_class} ({top_conf:.1f}%)</div>
+                <div class="kpi-sub">Leakage-Free Random Forest</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Annual Rainfall</div>
+                <div class="kpi-value">{row['Rainfall_mm']:,.0f} mm</div>
+                <div class="kpi-sub">Recharge-Worthy: {row['Recharge_Worthy_Area_Total_ha']:,.0f} ha</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Net Future Availability</div>
+                <div class="kpi-value">{row['Net_GW_Availability_Future_Use_ham']:,.0f} ham</div>
+                <div class="kpi-sub">Total Extraction: {row['Total_Ground_Water_Extraction_ham']:,.0f} ham</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
-    st.divider()
-
-    # ========================================================
-    # LOCATION SELECTION
-    # ========================================================
-
-    st.subheader("Location Information")
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-
-        state = st.selectbox(
-            "State",
-            sorted(
-                df["STATE"]
-                .dropna()
-                .unique()
-                .tolist()
-            )
-        )
-
-    with col2:
-
-        districts = sorted(
-            df[
-                df["STATE"] == state
-            ]["DISTRICT"]
-            .dropna()
-            .unique()
-            .tolist()
-        )
-
-        district = st.selectbox(
-            "District",
-            districts
-        )
-
-    with col3:
-
-        assessment_units = sorted(
-            df[
-                (df["STATE"] == state) &
-                (df["DISTRICT"] == district)
-            ]["ASSESSMENT_UNIT"]
-            .dropna()
-            .unique()
-            .tolist()
-        )
-
-        assessment_unit = st.selectbox(
-            "Assessment Unit",
-            assessment_units
-        )
-
-    # ========================================================
-    # GET SELECTED ROW FROM DATASET
-    # ========================================================
-
-    selected_rows = df[
-        (df["STATE"] == state) &
-        (df["DISTRICT"] == district) &
-        (df["ASSESSMENT_UNIT"] == assessment_unit)
-    ]
-
-    if selected_rows.empty:
-
-        st.warning(
-            "No dataset record was found for the selected location."
-        )
-
-        st.stop()
-
-    selected_row = selected_rows.iloc[0]
-
-    st.divider()
-
-    # ========================================================
-    # AUTOMATIC DATA RETRIEVAL
-    # ========================================================
-
-    st.subheader("Dataset Parameters")
-
-    st.caption(
-        "The following values have been automatically retrieved "
-        "from the INGRES groundwater dataset."
-    )
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        st.write("Rainfall and Geographical Parameters")
-
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Physical & Recharge Parameters**")
         st.dataframe(
             pd.DataFrame({
                 "Parameter": [
-                    "Rainfall (mm)",
-                    "Recharge Worthy Area Command (ha)",
-                    "Recharge Worthy Area Total (ha)",
-                    "Hilly Area (ha)",
-                    "Total Geographical Area (ha)"
+                    "Total Geographical Area (ha)",
+                    "Recharge-Worthy Area — Total (ha)",
+                    "Recharge-Worthy Area — Command (ha)",
+                    "Annual Groundwater Recharge (ham)",
+                    "Annual Extractable Resource (ham)",
                 ],
                 "Value": [
-                    selected_row["Rainfall_mm"],
-                    selected_row[
-                        "Recharge_Worthy_Area_Command_ha"
-                    ],
-                    selected_row[
-                        "Recharge_Worthy_Area_Total_ha"
-                    ],
-                    selected_row["Hilly_Area_ha"],
-                    selected_row[
-                        "Total_Geographical_Area_ha"
-                    ]
-                ]
+                    f"{row['Total_Geographical_Area_ha']:,.0f}",
+                    f"{row['Recharge_Worthy_Area_Total_ha']:,.0f}",
+                    f"{row['Recharge_Worthy_Area_Command_ha']:,.0f}",
+                    f"{row['Annual_Ground_Water_Recharge_ham']:,.1f}",
+                    f"{row['Annual_Extractable_Ground_Water_Resource_ham']:,.1f}",
+                ],
             }),
             hide_index=True,
-            width="stretch"
+            width="stretch",
         )
-
-    with col2:
-
-        st.write("Groundwater Parameters")
-
+    with c2:
+        st.markdown("**Sectoral Extraction Breakdown**")
         st.dataframe(
             pd.DataFrame({
                 "Parameter": [
-                    "Annual Ground Water Recharge (ham)",
-                    "Environmental Flows (ham)",
-                    "Annual Extractable Ground Water Resource (ham)",
-                    "Domestic Ground Water Extraction (ham)",
-                    "Industrial Ground Water Extraction (ham)",
-                    "Irrigation Ground Water Extraction (ham)",
-                    "Total Ground Water Extraction (ham)",
-                    "Stage of Ground Water Extraction (%)",
-                    "Domestic Allocation 2025 (ham)"
+                    "Irrigation Extraction (ham)",
+                    "Domestic Extraction (ham)",
+                    "Industrial Extraction (ham)",
+                    "Domestic Allocation 2025 (ham)",
+                    "Total Extraction (ham)",
                 ],
                 "Value": [
-                    selected_row[
-                        "Annual_Ground_Water_Recharge_ham"
-                    ],
-                    selected_row[
-                        "Environmental_Flows_ham"
-                    ],
-                    selected_row[
-                        "Annual_Extractable_Ground_Water_Resource_ham"
-                    ],
-                    selected_row[
-                        "Extraction_Domestic_ham"
-                    ],
-                    selected_row[
-                        "Extraction_Industrial_ham"
-                    ],
-                    selected_row[
-                        "Extraction_Irrigation_ham"
-                    ],
-                    selected_row[
-                        "Total_Ground_Water_Extraction_ham"
-                    ],
-                    selected_row[
-                        "Stage_of_Ground_Water_Extraction_pct"
-                    ],
-                    selected_row[
-                        "Allocation_Domestic_2025_ham"
-                    ]
-                ]
+                    f"{row['Extraction_Irrigation_ham']:,.1f}",
+                    f"{row['Extraction_Domestic_ham']:,.1f}",
+                    f"{row['Extraction_Industrial_ham']:,.1f}",
+                    f"{row['Allocation_Domestic_2025_ham']:,.1f}",
+                    f"{row['Total_Ground_Water_Extraction_ham']:,.1f}",
+                ],
             }),
             hide_index=True,
-            width="stretch"
+            width="stretch",
         )
+
+
+def handle_map_click_event(event_data, map_key: str):
+    """Extract clicked region customdata from Plotly selection event and open the pop-up dialog."""
+    if not event_data:
+        return
+    selection = event_data.get("selection", {}) if isinstance(event_data, dict) else getattr(event_data, "selection", {})
+    points = selection.get("points", []) if isinstance(selection, dict) else getattr(selection, "points", [])
+    if not points:
+        return
+    pt = points[0]
+    cdata = pt.get("customdata")
+    if cdata and len(cdata) >= 2:
+        dist_nm, st_nm = str(cdata[0]), str(cdata[1])
+        gid = str(cdata[2]) if len(cdata) >= 3 else ""
+        click_sig = f"{map_key}::{st_nm}::{dist_nm}"
+        if st.session_state.get("_last_click_sig") != click_sig:
+            st.session_state["_last_click_sig"] = click_sig
+            show_region_popup(dist_nm, st_nm, gid)
+
+
+# ============================================================
+# 404 PAGE FOR UNKNOWN ROUTES (#16)
+# ============================================================
+if requested_page not in VALID_PAGES:
+    st.error(f"**404 — Page Not Found:** The requested page `?page={requested_page}` does not exist.")
+    st.markdown(
+        """
+        <div class="empty-state-box">
+            <div class="empty-state-title">Page Not Found</div>
+            <p>The URL parameter you opened does not match any page in the INGRES Groundwater Portal.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    if st.button("← Return to Main Dashboard", type="primary"):
+        st.query_params["page"] = "dashboard"
+        st.rerun()
+    st.stop()
+
+rf_acc_str, rf_f1_str, rf_cv_str = "—", "—", "—"
+if not results_df.empty and "Random Forest" in results_df["Model"].values:
+    rf_row = results_df[results_df["Model"] == "Random Forest"].iloc[0]
+    rf_acc_str = f"{rf_row['Accuracy'] * 100:.1f}%"
+    rf_f1_str = f"{rf_row['Weighted F1']:.3f}"
+    rf_cv_str = f"{rf_row['CV Accuracy (5-Fold)'] * 100:.1f}%"
+
+risk_counts = df[TARGET_COLUMN].value_counts()
+safe_n = int(risk_counts.get("Safe", 0))
+semi_n = int(risk_counts.get("Semi-Critical", 0))
+crit_n = int(risk_counts.get("Critical", 0))
+over_n = int(risk_counts.get("Over-Exploited", 0))
+
+if requested_page != "dashboard":
+    st.markdown(
+        """
+        <div class="subpage-navbar">
+            <a class="back-btn" href="?page=dashboard" target="_self">← Back to Main Dashboard</a>
+            <div class="resource-links" style="margin-top:0;">
+                <a href="?page=dashboard" target="_self">Main Dashboard</a>
+                <a href="?page=assistant" target="_self">💬 AI Assistant</a>
+                <a href="?page=classifier" target="_self">1. Risk Classifier</a>
+                <a href="?page=analytics" target="_self">2. District Explorer</a>
+                <a href="?page=performance" target="_self">3. Model Audit</a>
+                <a href="?page=methodology" target="_self">4. Methodology</a>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# ============================================================
+# MAIN LANDING PAGE: SINGLE-PAGE EXECUTIVE DASHBOARD (`?page=dashboard`)
+# ============================================================
+if requested_page == "dashboard":
+    st.markdown(
+        """
+        <div class="editorial-header">
+            <div class="editorial-kicker">Central Ground Water Board (CGWB) · INGRES National Portal</div>
+            <h1 class="editorial-title">India Groundwater Extraction Risk Dashboard</h1>
+            <p class="editorial-subtitle">
+                District-level political & boundary monitoring across <strong>742 Indian districts</strong>.
+                Click any region on the map to pop up its full groundwater profile, or open a dedicated module page below.
+            </p>
+            <div class="resource-links">
+                <a href="?page=assistant" target="_self">💬 Open AI Groundwater Assistant →</a>
+                <a href="?page=classifier" target="_self">Open Risk Classifier →</a>
+                <a href="?page=analytics" target="_self">Open District Explorer →</a>
+                <a href="?page=performance" target="_self">Open Model Performance →</a>
+                <a href="?page=methodology" target="_self">Open Methodology & Leakage Audit →</a>
+                <a href="https://ingres.iith.ac.in" target="_blank" rel="noopener noreferrer">Official INGRES Portal ↗</a>
+                <a href="https://cgwb.gov.in" target="_blank" rel="noopener noreferrer">CGWB Ministry ↗</a>
+                <a href="https://www.data.gov.in" target="_blank" rel="noopener noreferrer">Open Data India ↗</a>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+        f"""
+        <div class="kpi-grid">
+            <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Safe']};">
+                <div class="kpi-label">Safe Districts (&le; 70%)</div>
+                <div class="kpi-value" style="color:{RISK_COLORS['Safe']};">{safe_n} <span style="font-size:0.92rem; font-weight:600;">({safe_n / len(df) * 100:.1f}%)</span></div>
+                <div class="kpi-sub">Blue region boundary on map</div>
+            </div>
+            <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Semi-Critical']};">
+                <div class="kpi-label">Semi-Critical (70% – 90%)</div>
+                <div class="kpi-value" style="color:#B45309;">{semi_n} <span style="font-size:0.92rem; font-weight:600;">({semi_n / len(df) * 100:.1f}%)</span></div>
+                <div class="kpi-sub">Yellow region boundary on map</div>
+            </div>
+            <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Critical']};">
+                <div class="kpi-label">Critical (90% – 100%)</div>
+                <div class="kpi-value" style="color:{RISK_COLORS['Critical']};">{crit_n} <span style="font-size:0.92rem; font-weight:600;">({crit_n / len(df) * 100:.1f}%)</span></div>
+                <div class="kpi-sub">Orange region boundary on map</div>
+            </div>
+            <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Over-Exploited']};">
+                <div class="kpi-label">Over-Exploited (&gt; 100%)</div>
+                <div class="kpi-value" style="color:{RISK_COLORS['Over-Exploited']};">{over_n} <span style="font-size:0.92rem; font-weight:600;">({over_n / len(df) * 100:.1f}%)</span></div>
+                <div class="kpi-sub">Red region boundary on map</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("### Explore Portal Pages")
+    st.markdown(
+        f"""
+        <div class="portal-grid">
+            <a class="portal-card" href="?page=classifier" target="_self">
+                <div class="portal-card-title">1. District Risk Classifier</div>
+                <div class="portal-card-desc">
+                    Predict CGWB sustainability tiers for any Indian district or simulate custom rainfall & extraction scenarios.
+                </div>
+                <div class="portal-card-cta">Open Classifier Page →</div>
+            </a>
+            <a class="portal-card" href="?page=analytics" target="_self">
+                <div class="portal-card-title">2. District Explorer & Data</div>
+                <div class="portal-card-desc">
+                    Filter all 742 districts by State, Risk Category, or name with synchronized map highlighting and CSV metrics.
+                </div>
+                <div class="portal-card-cta">Open Explorer Page →</div>
+            </a>
+            <a class="portal-card" href="?page=performance" target="_self">
+                <div class="portal-card-title">3. Model Performance Audit</div>
+                <div class="portal-card-desc">
+                    Compare Random Forest ({rf_acc_str} accuracy, {rf_f1_str} F1) against baselines, 5-fold CV, and unseen-state GroupKFold.
+                </div>
+                <div class="portal-card-cta">Open Performance Page →</div>
+            </a>
+            <a class="portal-card" href="?page=methodology" target="_self">
+                <div class="portal-card-title">4. Methodology & Data Sources</div>
+                <div class="portal-card-desc">
+                    Read the target leakage audit, kept vs. excluded features, and official CGWB / INGRES references.
+                </div>
+                <div class="portal-card-cta">Open Methodology Page →</div>
+            </a>
+            <a class="portal-card" href="?page=assistant" target="_self">
+                <div class="portal-card-title">5. 💬 AI Groundwater Assistant</div>
+                <div class="portal-card-desc">
+                    Ask questions in plain English about any district, compare cities, or run live "What-If" ML policy simulations with map sync.
+                </div>
+                <div class="portal-card-cta">Launch AI Chatbot →</div>
+            </a>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     st.divider()
 
-    # ========================================================
-    # CREATE MODEL INPUT
-    # ========================================================
-
-    input_data = pd.DataFrame({
-
-        "STATE": [selected_row["STATE"]],
-
-        "DISTRICT": [selected_row["DISTRICT"]],
-
-        "ASSESSMENT_UNIT": [
-            selected_row["ASSESSMENT_UNIT"]
-        ],
-
-        "Rainfall_mm": [
-            selected_row["Rainfall_mm"]
-        ],
-
-        "Recharge_Worthy_Area_Command_ha": [
-            selected_row[
-                "Recharge_Worthy_Area_Command_ha"
-            ]
-        ],
-
-        "Recharge_Worthy_Area_Total_ha": [
-            selected_row[
-                "Recharge_Worthy_Area_Total_ha"
-            ]
-        ],
-
-        "Hilly_Area_ha": [
-            selected_row["Hilly_Area_ha"]
-        ],
-
-        "Total_Geographical_Area_ha": [
-            selected_row[
-                "Total_Geographical_Area_ha"
-            ]
-        ],
-
-        "Annual_Ground_Water_Recharge_ham": [
-            selected_row[
-                "Annual_Ground_Water_Recharge_ham"
-            ]
-        ],
-
-        "Environmental_Flows_ham": [
-            selected_row[
-                "Environmental_Flows_ham"
-            ]
-        ],
-
-        "Annual_Extractable_Ground_Water_Resource_ham": [
-            selected_row[
-                "Annual_Extractable_Ground_Water_Resource_ham"
-            ]
-        ],
-
-        "Extraction_Domestic_ham": [
-            selected_row[
-                "Extraction_Domestic_ham"
-            ]
-        ],
-
-        "Extraction_Industrial_ham": [
-            selected_row[
-                "Extraction_Industrial_ham"
-            ]
-        ],
-
-        "Extraction_Irrigation_ham": [
-            selected_row[
-                "Extraction_Irrigation_ham"
-            ]
-        ],
-
-        "Total_Ground_Water_Extraction_ham": [
-            selected_row[
-                "Total_Ground_Water_Extraction_ham"
-            ]
-        ],
-
-        "Stage_of_Ground_Water_Extraction_pct": [
-            selected_row[
-                "Stage_of_Ground_Water_Extraction_pct"
-            ]
-        ],
-
-        "Allocation_Domestic_2025_ham": [
-            selected_row[
-                "Allocation_Domestic_2025_ham"
-            ]
-        ]
-    })
-
-    # ========================================================
-    # PREDICTION
-    # ========================================================
-
-    st.subheader("Generate Prediction")
-
-    predict = st.button(
-        "Predict Groundwater Availability",
-        type="primary",
-        width="stretch"
+    st.markdown("### Interactive Political & Region Boundary Map of India")
+    st.caption(
+        "**Click any region on the map to pop up its full CGWB groundwater assessment!** "
+        "When you select a specific District or State below, **only that dataset region is colored** (with its exact boundary), "
+        "leaving the rest of the political map uncolored."
     )
 
-    if predict:
+    all_district_options = ["All Dataset Regions (742 Districts)"] + [
+        f"{r['DISTRICT']}, {r['STATE']} — {r[TARGET_COLUMN]} ({r[STAGE_COLUMN]:.1f}%)"
+        for _, r in df.sort_values(["DISTRICT", "STATE"]).iterrows()
+    ]
+    all_state_options = ["All States & UTs"] + sorted(df["STATE"].dropna().unique().tolist())
 
-        try:
+    m_col1, m_col2, m_col3 = st.columns([2.1, 1.3, 1.0])
+    with m_col1:
+        picked_location = st.selectbox(
+            "Select District Region (Colors ONLY that region & zooms into its city/streets)",
+            options=all_district_options,
+            index=0,
+        )
+    with m_col2:
+        picked_state = st.selectbox(
+            "Or Select State (Colors ONLY dataset regions in that state)",
+            options=all_state_options,
+            index=0,
+        )
+    with m_col3:
+        basemap_choice = st.selectbox(
+            "Political Map Style",
+            options=["Detailed Street & City Map (OSM)", "Clean Political Labels (Carto)"],
+            index=0,
+        )
+    map_tile_style = "open-street-map" if "OSM" in basemap_choice else "carto-positron"
 
-            prediction = model.predict(
-                input_data
-            )[0]
+    zoom_state, zoom_district = None, None
+    matched_district_row = None
+    only_color_sel = False
 
-            water_volume = prediction * 10000
+    if picked_location != "All Dataset Regions (742 Districts)":
+        loc_part = picked_location.split(" — ", 1)[0]
+        dist_part, state_part = loc_part.rsplit(", ", 1)
+        zoom_district = dist_part.strip()
+        zoom_state = state_part.strip()
+        only_color_sel = True
+        sub_match = df[(df["DISTRICT"] == zoom_district) & (df["STATE"] == zoom_state)]
+        if not sub_match.empty:
+            matched_district_row = sub_match.iloc[0]
+    elif picked_state != "All States & UTs":
+        zoom_state = picked_state
+        only_color_sel = True
 
-            st.success(
-                "Prediction generated successfully."
-            )
+    render_legend_strip()
 
-            st.subheader("Prediction Result")
+    fig_map = build_india_risk_map(
+        df=df,
+        geojson_data=geojson_data,
+        selected_state=zoom_state,
+        selected_district=zoom_district,
+        map_style=map_tile_style,
+        only_color_selected=only_color_sel,
+    )
+    map_event = st.plotly_chart(
+        fig_map,
+        use_container_width=True,
+        key="dashboard_india_map",
+        on_select="rerun",
+        selection_mode=("points",),
+        config={"displayModeBar": True, "scrollZoom": True},
+    )
+    handle_map_click_event(map_event, "dashboard")
 
-            result_col1, result_col2, result_col3 = st.columns(3)
+    if matched_district_row is not None:
+        d_cat = str(matched_district_row[TARGET_COLUMN])
+        bg_c, fg_c, border_c, badge_txt = RISK_BADGE_THEME.get(d_cat, RISK_BADGE_THEME["No Data"])
+        st.markdown(
+            f"""
+            <div class="stone-card" style="border-left: 5px solid {border_c};">
+                <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.75rem;">
+                    <div>
+                        <div class="kpi-label">Selected Region Boundary ({matched_district_row['LAT']:.2f}° N, {matched_district_row['LON']:.2f}° E)</div>
+                        <div style="font-size:1.3rem; font-weight:750; color:#1C1917;">
+                            {matched_district_row['DISTRICT']}, {matched_district_row['STATE']}
+                        </div>
+                    </div>
+                    <span class="risk-badge" style="background-color:{bg_c}; color:{fg_c}; border:1px solid {border_c};">
+                        {badge_txt}
+                    </span>
+                </div>
+                <div class="kpi-grid" style="margin-top:0.85rem; margin-bottom:0;">
+                    <div class="kpi-card" style="background:#FAF8F5;">
+                        <div class="kpi-label">Extraction Stage</div>
+                        <div class="kpi-value">{matched_district_row[STAGE_COLUMN]:,.1f}%</div>
+                    </div>
+                    <div class="kpi-card" style="background:#FAF8F5;">
+                        <div class="kpi-label">Annual Rainfall</div>
+                        <div class="kpi-value">{matched_district_row['Rainfall_mm']:,.0f} mm</div>
+                    </div>
+                    <div class="kpi-card" style="background:#FAF8F5;">
+                        <div class="kpi-label">Total Extraction</div>
+                        <div class="kpi-value">{matched_district_row['Total_Ground_Water_Extraction_ham']:,.0f} ham</div>
+                    </div>
+                    <div class="kpi-card" style="background:#FAF8F5;">
+                        <div class="kpi-label">Net Future Availability</div>
+                        <div class="kpi-value">{matched_district_row['Net_GW_Availability_Future_Use_ham']:,.0f} ham</div>
+                    </div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
-            with result_col1:
-
-                st.metric(
-                    "Net Groundwater Availability",
-                    f"{prediction:,.2f} ham"
-                )
-
-            with result_col2:
-
-                st.metric(
-                    "Equivalent Water Volume",
-                    f"{water_volume:,.0f} m³"
-                )
-
-            with result_col3:
-
-                st.metric(
-                    "Model R² Score",
-                    "0.9533"
-                )
-
-            st.info(
-                f"Location: {assessment_unit}, "
-                f"{district}, {state}. "
-                f"The Random Forest model predicts "
-                f"{prediction:,.2f} ham of net groundwater "
-                f"availability for future use."
-            )
-
-            # ------------------------------------------------
-            # ACTUAL DATASET VALUE
-            # ------------------------------------------------
-
-            actual_value = selected_row[
-                "Net_GW_Availability_Future_Use_ham"
-            ]
-
-            st.subheader(
-                "Prediction Validation"
-            )
-
-            comparison_col1, comparison_col2 = st.columns(2)
-
-            with comparison_col1:
-
-                st.metric(
-                    "Model Prediction",
-                    f"{prediction:,.2f} ham"
-                )
-
-            with comparison_col2:
-
-                st.metric(
-                    "Reference Value",
-                    f"{actual_value:,.2f} ham"
-                )
-
-            difference = abs(
-                actual_value - prediction
-            )
-
-            st.write(
-                f"Absolute Difference: "
-                f"**{difference:,.2f} ham**"
-            )
-
-        except Exception as e:
-
-            st.error(
-                f"Prediction failed: {e}"
-            )
 
 # ============================================================
-# ANALYTICS PAGE
+# SUB-PAGE 0: AI GROUNDWATER ASSISTANT (`?page=assistant`)
 # ============================================================
-
-with tab_analytics:
-
-    st.header("Groundwater Analytics")
-
+elif requested_page == "assistant":
+    st.header("💬 INGRES AI Groundwater & Policy Assistant")
     st.write(
-        "Explore the groundwater dataset, feature relationships "
-        "and the factors influencing groundwater availability."
+        "Ask about any of the **742 Indian districts**, compare cities or states, or run live **\"What-If\" ML policy simulations** "
+        "(e.g., *\"What if irrigation in Lucknow drops by 25%?\"*). The political map on the right automatically zooms to the region you ask about!"
     )
 
-    st.divider()
-
-    # ========================================================
-    # DATASET SUMMARY
-    # ========================================================
-
-    st.subheader("Dataset Summary")
-
-    col1, col2, col3, col4 = st.columns(4)
-
-    with col1:
-        st.metric("Observations", "742")
-
-    with col2:
-        st.metric("Input Features", "17")
-
-    with col3:
-        st.metric("Target Variable", "Net GW Availability")
-
-    with col4:
-        st.metric("Best R² Score", "0.9533")
-
-    st.divider()
-
-    # ========================================================
-    # FEATURE-TO-TARGET CORRELATION
-    # ========================================================
-
-    st.subheader("Feature-to-Target Correlation")
-
-    target = "Net_GW_Availability_Future_Use_ham"
-
-    numerical_df = df.select_dtypes(
-        include=["number"]
-    )
-
-    target_corr = (
-        numerical_df.corr()[target]
-        .drop(target)
-        .sort_values(ascending=False)
-    )
-
-    st.dataframe(
-        target_corr
-        .rename("Correlation")
-        .round(3)
-        .to_frame(),
-        width="stretch"
-    )
-
-    st.write("")
-
-    st.bar_chart(
-        target_corr,
-        width="stretch"
-    )
-
-    st.caption(
-        "Positive values indicate a positive relationship with "
-        "net groundwater availability, while negative values "
-        "indicate an inverse relationship."
-    )
-
-    st.divider()
-
-    # ========================================================
-    # FEATURE IMPORTANCE
-    # ========================================================
-
-    st.subheader("Random Forest Feature Importance")
-
-    importance_data = pd.DataFrame({
-        "Feature": [
-            "Annual Ground Water Recharge",
-            "Stage of Ground Water Extraction",
-            "Annual Extractable Ground Water Resource",
-            "Environmental Flows",
-            "Rainfall",
-            "Extraction Irrigation",
-            "Domestic Allocation 2025",
-            "Total Ground Water Extraction",
-            "Extraction Domestic",
-            "Recharge Worthy Area Command"
-        ],
-
-        "Importance": [
-            0.339517,
-            0.321982,
-            0.277359,
-            0.013251,
-            0.009118,
-            0.006781,
-            0.005357,
-            0.005345,
-            0.003325,
-            0.003296
-        ]
-    })
-
-    importance_data = importance_data.sort_values(
-        "Importance",
-        ascending=True
-    )
-
-    st.bar_chart(
-        importance_data.set_index("Feature")
-    )
-
-    st.caption(
-        "Feature importance shows how strongly each feature "
-        "contributes to the Random Forest model's predictions."
-    )
-
-    st.divider()
-
-    # ========================================================
-    # CORRELATION MATRIX
-    # ========================================================
-
-    st.subheader("Groundwater Correlation Matrix")
-
-    correlation = numerical_df.corr()
-
-    st.dataframe(
-        correlation.round(3),
-        width="stretch"
-    )
-
-    st.caption(
-        "Values close to +1 or -1 indicate strong relationships "
-        "between variables. Values close to 0 indicate weaker "
-        "linear relationships."
-    )
-
-
-# ============================================================
-# MODEL PERFORMANCE PAGE
-# ============================================================
-
-with tab_model:
-
-    st.header("Model Performance")
-
-    st.write(
-        "Comparison of the machine learning models evaluated "
-        "for groundwater availability prediction."
-    )
-
-    st.divider()
-
-    # ========================================================
-    # MODEL COMPARISON
-    # ========================================================
-
-    st.subheader("Model Comparison")
-
-    results = pd.read_csv(
-        "results/model_results.csv"
-    )
-
-    st.dataframe(
-        results.round(4),
-        width="stretch",
-        hide_index=True
-    )
-
-    st.divider()
-
-    # ========================================================
-    # PERFORMANCE METRICS
-    # ========================================================
-
-    st.subheader("Performance Metrics")
-
-    col1, col2, col3, col4 = st.columns(4)
-
-    with col1:
-        st.metric(
-            "Best Model",
-            "Random Forest"
-        )
-
-    with col2:
-        st.metric(
-            "R² Score",
-            "0.9533"
-        )
-
-    with col3:
-        st.metric(
-            "MAE",
-            "2925.91 ham"
-        )
-
-    with col4:
-        st.metric(
-            "RMSE",
-            "6197.21 ham"
-        )
-
-    st.divider()
-
-    # ========================================================
-    # R² COMPARISON
-    # ========================================================
-
-    st.subheader("R² Score Comparison")
-
-    r2_data = results[
-        ["Model", "R2 Score"]
-    ].copy()
-
-    r2_data = r2_data.set_index("Model")
-
-    st.bar_chart(
-        r2_data
-    )
-
-    st.caption(
-        "Higher R² values indicate better explanatory "
-        "performance of the regression model."
-    )
-
-    st.divider()
-
-    # ========================================================
-    # ERROR COMPARISON
-    # ========================================================
-
-    st.subheader("RMSE Comparison")
-
-    rmse_data = results[
-        ["Model", "RMSE"]
-    ].copy()
-
-    rmse_data = rmse_data.set_index("Model")
-
-    st.bar_chart(
-        rmse_data
-    )
-
-    st.caption(
-        "Lower RMSE indicates lower prediction error."
-    )
-
-    st.divider()
-
-    # ========================================================
-    # ACTUAL VS PREDICTED
-    # ========================================================
-
-    st.subheader("Actual vs Predicted Values")
-
-    actual_predicted_path = (
-        "results/actual_vs_predicted.png"
-    )
-
-    try:
-
-        st.image(
-            actual_predicted_path,
-            width="stretch"
-        )
-
+    # API Key Status & One-Click Save Box (Saves directly to gitignored .env)
+    current_api_key = get_configured_api_key(st.session_state.get("user_gemini_api_key"))
+    with st.expander(
+        "🔑 Gemini API Key Settings ("
+        + ("Connected ✅ — Using `gemini-3.8-flash` + Grounded INGRES Data" if current_api_key else "Optional — Paste your key here or in `.env`")
+        + ")",
+        expanded=not bool(current_api_key),
+    ):
         st.caption(
-            "The closer the predicted values are to the "
-            "actual values, the better the model performance."
+            f"You can either paste your key into `{ENV_FILE_PATH}` after `GEMINI_API_KEY=` **or** paste it in the masked box below and click **Save Key**."
         )
+        k_col1, k_col2 = st.columns([3.2, 1.0])
+        with k_col1:
+            entered_key = st.text_input(
+                "Gemini API Key (Typing is hidden)",
+                type="password",
+                placeholder="AIzaSy...",
+                label_visibility="collapsed",
+            )
+        with k_col2:
+            if st.button("Save Key to .env", type="primary", width="stretch"):
+                if entered_key.strip():
+                    save_api_key_to_env(entered_key.strip())
+                    st.session_state["user_gemini_api_key"] = entered_key.strip()
+                    st.success("API Key saved to `.env`! Gemini (`gemini-3.8-flash`) is now active.")
+                    st.rerun()
+                else:
+                    st.error("Please paste a valid Gemini API key first.")
 
-    except Exception:
-
-        st.warning(
-            "Actual vs Predicted plot is not available."
-        )
-
-    st.divider()
-
-    # ========================================================
-    # BEST MODEL
-    # ========================================================
-
-    st.subheader("Selected Model")
-
-    st.success(
-        "Random Forest Regressor"
-    )
-
-    st.write(
-        """
-        Random Forest achieved the best overall performance
-        among the evaluated models.
-
-        The model achieved an R² score of 0.9533, meaning that
-        approximately 95.33% of the variation in net groundwater
-        availability is explained by the model's input features.
-
-        It also produced the lowest MAE and a very competitive
-        RMSE compared with the other evaluated models.
-        """
-    )
-
-
-# ============================================================
-# ABOUT PAGE
-# ============================================================
-
-with tab_about:
-
-    st.header("About the Project")
-
-    st.write(
-        "A machine learning based system for predicting "
-        "Net Groundwater Availability for Future Use."
-    )
-
-    st.divider()
-
-    # ========================================================
-    # OBJECTIVE
-    # ========================================================
-
-    st.subheader("Project Objective")
-
-    st.write(
-        """
-        The objective of this project is to develop a machine
-        learning system that predicts the net groundwater
-        availability for future use using groundwater,
-        rainfall, geographical and extraction-related
-        parameters.
-        """
-    )
-
-    st.divider()
-
-    # ========================================================
-    # DATASET
-    # ========================================================
-
-    st.subheader("Dataset")
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-        st.metric(
-            "Records",
-            "742"
-        )
-
-    with col2:
-        st.metric(
-            "Original Features",
-            "20"
-        )
-
-    with col3:
-        st.metric(
-            "Model Features",
-            "17"
-        )
-
-    st.write(
-        """
-        The dataset contains groundwater assessment records
-        covering geographical, rainfall, groundwater recharge,
-        groundwater extraction and environmental parameters.
-
-        The target variable used for prediction is:
-
-        Net_GW_Availability_Future_Use_ham
-        """
-    )
-
-    st.divider()
-
-    # ========================================================
-    # MACHINE LEARNING WORKFLOW
-    # ========================================================
-
-    st.subheader("Machine Learning Workflow")
-
-    st.write(
-        """
-        1. Dataset loading
-
-        2. Data preprocessing
-
-        3. Missing value treatment
-
-        4. Outlier analysis
-
-        5. Categorical variable encoding
-
-        6. Feature scaling
-
-        7. Feature correlation analysis
-
-        8. Train-test split
-
-        9. Training multiple regression models
-
-        10. Model evaluation
-
-        11. Feature importance analysis
-
-        12. Selection of the best model
-
-        13. Groundwater availability prediction
-        """
-    )
-
-    st.divider()
-
-    # ========================================================
-    # MODELS
-    # ========================================================
-
-    st.subheader("Models Evaluated")
-
-    model_data = pd.DataFrame({
-        "Model": [
-            "Linear Regression",
-            "Decision Tree",
-            "Random Forest",
-            "Gradient Boosting"
-        ],
-
-        "R² Score": [
-            0.8348,
-            0.8982,
-            0.9533,
-            0.9531
-        ],
-
-        "RMSE (ham)": [
-            11657.29,
-            9150.93,
-            6197.21,
-            6210.55
+    if "chat_messages" not in st.session_state:
+        st.session_state["chat_messages"] = [
+            {
+                "role": "assistant",
+                "text": (
+                    "Hello! I am your **INGRES Groundwater Data & ML Policy Assistant**.\n\n"
+                    "You can ask me:\n"
+                    "- **District Profiles:** *\"How is groundwater in Lucknow?\"* or *\"Tell me about New Delhi\"*\n"
+                    "- **What-If ML Simulations:** *\"What if irrigation in Lucknow decreases by 25%?\"* or *\"What if rainfall in Jaipur increases by 30%?\"*\n"
+                    "- **Comparisons:** *\"Compare Lucknow and Jaipur\"*\n"
+                    "- **State & Risk Rankings:** *\"Summary of Uttar Pradesh\"* or *\"Top 5 most over-exploited districts in Punjab\"*"
+                ),
+                "table": None,
+                "focus_state": "Uttar Pradesh",
+                "focus_district": "Lucknow",
+            }
         ]
-    })
+    if "chat_focus_state" not in st.session_state:
+        st.session_state["chat_focus_state"] = "Uttar Pradesh"
+    if "chat_focus_district" not in st.session_state:
+        st.session_state["chat_focus_district"] = "Lucknow"
 
-    st.dataframe(
-        model_data,
-        width="stretch",
-        hide_index=True
-    )
+    # Quick-prompt buttons
+    st.caption("Quick Sample Prompts (Click to ask):")
+    qp_cols = st.columns(5)
+    sample_prompts = [
+        "How is groundwater in Lucknow?",
+        "What if irrigation in Lucknow drops by 25%?",
+        "Compare Lucknow and Jaipur",
+        "Over-exploited districts in Uttar Pradesh",
+        "What is the model accuracy and leakage fix?",
+    ]
+    triggered_prompt = None
+    for idx, sp in enumerate(sample_prompts):
+        with qp_cols[idx]:
+            if st.button(sp, key=f"qp_btn_{idx}", width="stretch"):
+                triggered_prompt = sp
 
-    st.divider()
+    user_typed = st.chat_input("Ask about any Indian district, state, or 'What if irrigation in Lucknow drops by 25%?'...")
+    active_query = triggered_prompt or user_typed
 
-    # ========================================================
-    # SELECTED MODEL
-    # ========================================================
+    if active_query:
+        st.session_state["chat_messages"].append({
+            "role": "user",
+            "text": active_query,
+            "table": None,
+        })
+        resp = answer_groundwater_query(
+            query=active_query,
+            df=df,
+            model=model,
+            results_df=results_df,
+            importance_df=importance_df,
+        )
+        if resp.focus_state:
+            st.session_state["chat_focus_state"] = resp.focus_state
+        if resp.focus_district:
+            st.session_state["chat_focus_district"] = resp.focus_district
+        elif resp.focus_state:
+            st.session_state["chat_focus_district"] = None
 
-    st.subheader("Selected Model")
+        st.session_state["chat_messages"].append({
+            "role": "assistant",
+            "text": resp.text,
+            "table": resp.table,
+            "focus_state": resp.focus_state,
+            "focus_district": resp.focus_district,
+        })
 
-    st.success(
-        "Random Forest Regressor"
-    )
+    chat_col, map_col = st.columns([1.35, 1.05])
+    with chat_col:
+        for msg in st.session_state["chat_messages"]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["text"])
+                if msg.get("table") is not None and not msg["table"].empty:
+                    st.dataframe(msg["table"], hide_index=True, width="stretch")
 
+        if len(st.session_state["chat_messages"]) > 1:
+            if st.button("Clear Conversation History"):
+                st.session_state.pop("chat_messages", None)
+                st.rerun()
+
+    with map_col:
+        f_st = st.session_state.get("chat_focus_state")
+        f_dist = st.session_state.get("chat_focus_district")
+        loc_header = f"{f_dist}, {f_st}" if f_dist else (f_st or "All India")
+        st.markdown(f"#### Live Chat Map Focus: **{loc_header}**")
+        render_legend_strip()
+        fig_chat_map = build_india_risk_map(
+            df=df,
+            geojson_data=geojson_data,
+            selected_state=f_st,
+            selected_district=f_dist,
+            only_color_selected=bool(f_st or f_dist),
+        )
+        chat_map_event = st.plotly_chart(
+            fig_chat_map,
+            use_container_width=True,
+            key="assistant_india_map",
+            on_select="rerun",
+            selection_mode=("points",),
+            config={"displayModeBar": True, "scrollZoom": True},
+        )
+        handle_map_click_event(chat_map_event, "assistant")
+
+
+# ============================================================
+# SUB-PAGE 1: DISTRICT RISK CLASSIFIER (`?page=classifier`)
+# ============================================================
+elif requested_page == "classifier":
+    st.header("District Groundwater Risk Classifier")
     st.write(
-        """
-        Random Forest was selected because it achieved the
-        highest R² score and the lowest MAE among the evaluated
-        models.
-
-        Performance:
-
-        R² Score: 0.9533
-
-        MAE: 2925.91 ham
-
-        RMSE: 6197.21 ham
-        """
+        "Select any district in India (e.g., Lucknow in Uttar Pradesh) or enter custom parameters. "
+        "The map below colors **only the selected district's boundary** so you can clearly see its exact region."
     )
 
-    st.divider()
+    mode = st.segmented_control(
+        "Input Mode",
+        options=["Select Existing District", "Custom Scenario Simulator"],
+        default="Select Existing District",
+    )
 
-    # ========================================================
-    # IMPORTANT FEATURES
-    # ========================================================
+    if mode == "Select Existing District":
+        col_state, col_dist = st.columns(2)
+        with col_state:
+            states = sorted(df["STATE"].dropna().unique().tolist())
+            default_st_idx = states.index("Uttar Pradesh") if "Uttar Pradesh" in states else 0
+            state = st.selectbox("State / Union Territory", states, index=default_st_idx)
+        with col_dist:
+            state_rows = df[df["STATE"] == state]
+            districts = sorted(state_rows["DISTRICT"].dropna().unique().tolist())
+            default_d_idx = districts.index("Lucknow") if "Lucknow" in districts else 0
+            district = st.selectbox("District", districts, index=default_d_idx)
 
-    st.subheader("Most Important Features")
+        matched = df[(df["STATE"] == state) & (df["DISTRICT"] == district)]
+        if matched.empty:
+            st.markdown(
+                """
+                <div class="empty-state-box">
+                    <div class="empty-state-title">No District Record Found</div>
+                    <p>No assessment unit matched the selected State and District combination.</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.stop()
 
-    important_features = pd.DataFrame({
-        "Feature": [
-            "Annual Ground Water Recharge",
-            "Stage of Ground Water Extraction",
-            "Annual Extractable Ground Water Resource",
-            "Environmental Flows",
-            "Rainfall"
-        ],
+        row = matched.iloc[0]
+        input_payload = {col: float(row[col]) for col in NUMERICAL_FEATURES}
+        input_payload["STATE"] = str(row["STATE"])
+        actual_category = str(row[TARGET_COLUMN])
+        actual_stage = float(row[STAGE_COLUMN])
+    else:
+        st.caption("Adjust physical and demand parameters below to test policy or climate scenarios.")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            state = st.selectbox("State / UT", sorted(df["STATE"].dropna().unique().tolist()))
+            rainfall = st.number_input("Annual Rainfall (mm)", min_value=0.0, max_value=12000.0, value=1080.0, step=25.0)
+            geo_area = st.number_input("Total Geographical Area (ha)", min_value=0.0, max_value=5000000.0, value=320000.0, step=5000.0)
+            hilly_area = st.number_input("Hilly Area (ha)", min_value=0.0, max_value=5000000.0, value=8000.0, step=1000.0)
+        with c2:
+            rw_total = st.number_input("Recharge-Worthy Area — Total (ha)", min_value=0.0, max_value=5000000.0, value=265000.0, step=5000.0)
+            rw_cmd = st.number_input("Recharge-Worthy Area — Command (ha)", min_value=0.0, max_value=5000000.0, value=22000.0, step=2000.0)
+            dom_ext = st.number_input("Domestic Extraction (ham)", min_value=0.0, max_value=200000.0, value=2550.0, step=100.0)
+        with c3:
+            ind_ext = st.number_input("Industrial Extraction (ham)", min_value=0.0, max_value=200000.0, value=105.0, step=25.0)
+            irr_ext = st.number_input("Irrigation Extraction (ham)", min_value=0.0, max_value=500000.0, value=22000.0, step=500.0)
+            dom_alloc = st.number_input("Projected Domestic Allocation 2025 (ham)", min_value=0.0, max_value=250000.0, value=2950.0, step=100.0)
 
-        "Importance": [
-            0.339517,
-            0.321982,
-            0.277359,
-            0.013251,
-            0.009118
+        district = None
+        actual_category = None
+        actual_stage = None
+        input_payload = {
+            "STATE": state,
+            "Rainfall_mm": rainfall,
+            "Recharge_Worthy_Area_Command_ha": rw_cmd,
+            "Recharge_Worthy_Area_Total_ha": rw_total,
+            "Hilly_Area_ha": hilly_area,
+            "Total_Geographical_Area_ha": geo_area,
+            "Extraction_Domestic_ham": dom_ext,
+            "Extraction_Industrial_ham": ind_ext,
+            "Extraction_Irrigation_ham": irr_ext,
+            "Allocation_Domestic_2025_ham": dom_alloc,
+        }
+
+    run_btn = st.button("Classify Groundwater Extraction Risk", type="primary", width="stretch")
+
+    if not run_btn:
+        st.markdown(
+            """
+            <div class="empty-state-box">
+                <div class="empty-state-title">Ready to Classify District Risk</div>
+                <p>
+                    Click <strong>Classify Groundwater Extraction Risk</strong> above to run the leakage-free
+                    Random Forest classifier and view the full non-truncated verification cards.
+                </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        if input_payload["Total_Geographical_Area_ha"] <= 0 or input_payload["Recharge_Worthy_Area_Total_ha"] <= 0:
+            st.error(
+                "**Validation Error:** Total Geographical Area and Recharge-Worthy Area must be greater than 0 ha "
+                "(some urban/island records in the raw CGWB table report 0 ha; switch to Custom Scenario Simulator "
+                "or select another district to evaluate physical area ratios)."
+            )
+        elif input_payload["Recharge_Worthy_Area_Command_ha"] > input_payload["Recharge_Worthy_Area_Total_ha"] * 1.05:
+            st.error(
+                "**Validation Error:** Command recharge-worthy area cannot exceed total recharge-worthy area."
+            )
+        else:
+            input_df = pd.DataFrame([input_payload])
+            pred_class = str(model.predict(input_df)[0])
+            probs = model.predict_proba(input_df)[0]
+            prob_map = dict(zip(model.classes_, probs))
+            top_conf = prob_map.get(pred_class, 0.0) * 100.0
+
+            loc_title = f"{district}, {state}" if district else f"Custom Scenario ({state})"
+            st.success(
+                f"Risk classification completed for **{loc_title}** "
+                f"(Model confidence: **{top_conf:.1f}%**)."
+            )
+
+            bg_col, fg_col, border_col, label_desc = RISK_BADGE_THEME.get(
+                pred_class, RISK_BADGE_THEME["No Data"]
+            )
+
+            if actual_category is not None:
+                gt_bg, gt_fg, gt_border, _ = RISK_BADGE_THEME.get(actual_category, RISK_BADGE_THEME["No Data"])
+                gt_status_html = (
+                    f'<span class="risk-badge" style="background-color:{gt_bg}; color:{gt_fg}; border:1px solid {gt_border};">'
+                    f'CGWB: {actual_category} ({actual_stage:.1f}%)'
+                    f'</span>'
+                )
+                gt_sub = "Matches official CGWB tier" if pred_class == actual_category else "Official CGWB reference tier"
+            else:
+                gt_status_html = f'<div class="kpi-value">{rf_cv_str}</div>'
+                gt_sub = "5-Fold Cross-Validation Accuracy"
+
+            st.markdown(
+                f"""
+                <div class="stone-card" style="border-left: 5px solid {border_col};">
+                    <div style="font-size:0.8rem; color:#57534E; text-transform:uppercase; font-weight:700; margin-bottom:0.45rem;">
+                        Predicted CGWB Sustainability Category
+                    </div>
+                    <span class="risk-badge" style="background-color:{bg_col}; color:{fg_col}; border:1px solid {border_col};">
+                        {label_desc}
+                    </span>
+                </div>
+
+                <div class="kpi-grid">
+                    <div class="kpi-card">
+                        <div class="kpi-label">Predicted Risk Tier</div>
+                        <div class="kpi-value" style="color:{border_col};">{pred_class}</div>
+                        <div class="kpi-sub">Leakage-Free Random Forest</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">Classifier Confidence</div>
+                        <div class="kpi-value">{top_conf:.1f}%</div>
+                        <div class="kpi-sub">Highest class probability</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">Ground-Truth Verification</div>
+                        <div style="margin-top:0.2rem;">{gt_status_html}</div>
+                        <div class="kpi-sub">{gt_sub}</div>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            prob_rows = pd.DataFrame({
+                "Risk Tier": RISK_CATEGORIES,
+                "Map Color": ["Blue (#2563EB)", "Yellow (#EAB308)", "Orange (#F97316)", "Red (#DC2626)"],
+                "Predicted Probability (%)": [round(prob_map.get(cat, 0.0) * 100, 1) for cat in RISK_CATEGORIES],
+            })
+            st.markdown("**Predicted Class Probability Distribution**")
+            st.dataframe(prob_rows, hide_index=True, width="stretch")
+
+    st.markdown("#### Selected District Region Boundary on Political Map (Click region for pop-up)")
+    render_legend_strip()
+    fig_cls_map = build_india_risk_map(
+        df=df,
+        geojson_data=geojson_data,
+        selected_state=state,
+        selected_district=district,
+        only_color_selected=True,
+    )
+    cls_event = st.plotly_chart(
+        fig_cls_map,
+        use_container_width=True,
+        key="classifier_india_map",
+        on_select="rerun",
+        selection_mode=("points",),
+        config={"displayModeBar": True, "scrollZoom": True},
+    )
+    handle_map_click_event(cls_event, "classifier")
+
+
+# ============================================================
+# SUB-PAGE 2: DISTRICT EXPLORER & ANALYTICS (`?page=analytics`)
+# ============================================================
+elif requested_page == "analytics":
+    st.header("District Explorer & Geospatial Filter")
+    st.write(
+        "Search for any city/district (e.g., **Lucknow**) or filter by State and Risk Category. "
+        "**Only the matching dataset regions are colored on the map**, and clicking any region opens its pop-up profile."
+    )
+
+    f_col1, f_col2, f_col3 = st.columns(3)
+    with f_col1:
+        selected_states = st.multiselect(
+            "Filter by State / UT",
+            options=sorted(df["STATE"].dropna().unique().tolist()),
+            default=[],
+            placeholder="All 37 States & UTs",
+        )
+    with f_col2:
+        selected_risks = st.multiselect(
+            "Filter by CGWB Risk Category",
+            options=RISK_CATEGORIES,
+            default=RISK_CATEGORIES,
+        )
+    with f_col3:
+        search_query = st.text_input("Search District Name (Colors only matching region)", value="", placeholder="e.g. Lucknow, Jaipur, Hugli...")
+
+    filtered = df.copy()
+    if selected_states:
+        filtered = filtered[filtered["STATE"].isin(selected_states)]
+    if selected_risks:
+        filtered = filtered[filtered[TARGET_COLUMN].isin(selected_risks)]
+    else:
+        filtered = filtered.iloc[0:0]
+    if search_query.strip():
+        filtered = filtered[filtered["DISTRICT"].str.contains(search_query.strip(), case=False, na=False)]
+
+    if filtered.empty:
+        st.markdown(
+            """
+            <div class="empty-state-box">
+                <div class="empty-state-title">No Districts Match Your Current Filters</div>
+                <p>Try clearing the district search box or selecting additional CGWB Risk Categories above.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        counts = filtered[TARGET_COLUMN].value_counts()
+        st.markdown(
+            f"""
+            <div class="kpi-grid">
+                <div class="kpi-card">
+                    <div class="kpi-label">Matching Regions</div>
+                    <div class="kpi-value">{len(filtered)}</div>
+                </div>
+                <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Safe']};">
+                    <div class="kpi-label">Safe (Blue)</div>
+                    <div class="kpi-value" style="color:{RISK_COLORS['Safe']};">{counts.get('Safe', 0)}</div>
+                </div>
+                <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Semi-Critical']};">
+                    <div class="kpi-label">Semi-Critical (Yellow)</div>
+                    <div class="kpi-value" style="color:#B45309;">{counts.get('Semi-Critical', 0)}</div>
+                </div>
+                <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Critical']};">
+                    <div class="kpi-label">Critical (Orange)</div>
+                    <div class="kpi-value" style="color:{RISK_COLORS['Critical']};">{counts.get('Critical', 0)}</div>
+                </div>
+                <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Over-Exploited']};">
+                    <div class="kpi-label">Over-Exploited (Red)</div>
+                    <div class="kpi-value" style="color:{RISK_COLORS['Over-Exploited']};">{counts.get('Over-Exploited', 0)}</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        focus_dist = filtered.iloc[0]["DISTRICT"] if (search_query.strip() and len(filtered) == 1) else None
+        focus_state = filtered.iloc[0]["STATE"] if len(filtered["STATE"].unique()) == 1 else None
+
+        render_legend_strip()
+        fig_exp_map = build_india_risk_map(
+            df=filtered,
+            geojson_data=geojson_data,
+            selected_state=focus_state,
+            selected_district=focus_dist,
+        )
+        exp_event = st.plotly_chart(
+            fig_exp_map,
+            use_container_width=True,
+            key="explorer_india_map",
+            on_select="rerun",
+            selection_mode=("points",),
+            config={"displayModeBar": True, "scrollZoom": True},
+        )
+        handle_map_click_event(exp_event, "explorer")
+
+        display_cols = [
+            "STATE",
+            "DISTRICT",
+            TARGET_COLUMN,
+            STAGE_COLUMN,
+            "LAT",
+            "LON",
+            "Rainfall_mm",
+            "Recharge_Worthy_Area_Total_ha",
+            "Extraction_Irrigation_ham",
+            "Extraction_Domestic_ham",
         ]
-    })
-
-    st.dataframe(
-        important_features,
-        width="stretch",
-        hide_index=True
-    )
-
-    st.divider()
-
-    # ========================================================
-    # TECHNOLOGY STACK
-    # ========================================================
-
-    st.subheader("Technology Stack")
-
-    st.write(
-        """
-        Python
-
-        Pandas and NumPy
-
-        Scikit-learn
-
-        Matplotlib and Seaborn
-
-        Joblib
-
-        Streamlit
-        """
-    )
-
-    st.divider()
-
-    # ========================================================
-    # PROJECT OUTPUT
-    # ========================================================
-
-    st.subheader("System Output")
-
-    st.write(
-        """
-        The system accepts groundwater and geographical
-        parameters from the user and uses the trained Random
-        Forest model to estimate the net groundwater
-        availability for future use.
-
-        The predicted value is presented both in ham and
-        equivalent cubic metres of water.
-        """
-    )
+        st.dataframe(
+            filtered[display_cols].round(2),
+            hide_index=True,
+            width="stretch",
+        )
 
 
 # ============================================================
-# FOOTER
+# SUB-PAGE 3: MODEL PERFORMANCE AUDIT (`?page=performance`)
 # ============================================================
+elif requested_page == "performance":
+    st.header("Model Evaluation & Generalization Audit")
+    st.write(
+        "Models are evaluated on three distinct protocols: a stratified 20% hold-out split, "
+        "5-fold Stratified Cross-Validation, and **5-fold State-Grouped Cross-Validation (`GroupKFold`)** "
+        "to measure how well each model generalizes to states unseen during training."
+    )
+
+    st.markdown(
+        f"""
+        <div class="kpi-grid">
+            <div class="kpi-card">
+                <div class="kpi-label">Selected Classifier</div>
+                <div class="kpi-value">Random Forest</div>
+                <div class="kpi-sub">300 trees · balanced subsample</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Hold-Out Test Accuracy</div>
+                <div class="kpi-value">{rf_acc_str}</div>
+                <div class="kpi-sub">149 stratified test districts</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Test Weighted F1</div>
+                <div class="kpi-value">{rf_f1_str}</div>
+                <div class="kpi-sub">Across all 4 CGWB tiers</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">5-Fold CV Accuracy</div>
+                <div class="kpi-value">{rf_cv_str}</div>
+                <div class="kpi-sub">Out-of-fold generalization</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if not results_df.empty:
+        st.dataframe(results_df, hide_index=True, width="stretch")
+
+    st.divider()
+    p_col1, p_col2 = st.columns(2)
+    with p_col1:
+        st.markdown("**Confusion Matrix (Held-Out Test Split)**")
+        cm_path = PROJECT_ROOT / "results" / "actual_vs_predicted.png"
+        if cm_path.exists():
+            st.image(str(cm_path), width="stretch")
+    with p_col2:
+        st.markdown("**Classifier Comparison & Feature Importance**")
+        comp_path = PROJECT_ROOT / "results" / "model_comparison.png"
+        if comp_path.exists():
+            st.image(str(comp_path), width="stretch")
+
+
+# ============================================================
+# SUB-PAGE 4: METHODOLOGY & LEAKAGE AUDIT (`?page=methodology`)
+# ============================================================
+elif requested_page == "methodology":
+    st.header("Methodology & Why Target Leakage Was Removed")
+    st.markdown(
+        """
+        <div class="stone-card">
+            <strong>Why the original regression formulation was replaced:</strong><br>
+            In the CGWB INGRES assessment table, <code>Net_GW_Availability_Future_Use_ham</code> is defined by the accounting identity:
+            <br><br>
+            <code>Net Availability = Annual Extractable Resource − Industrial Extraction − Irrigation Extraction − Domestic Allocation (2025)</code>
+            <br><br>
+            Passing all 17 columns into a regressor allowed tree ensembles to achieve an artificial <strong>R² = 0.953</strong>
+            by re-computing a subtraction rather than learning hydrogeology. Removing those accounting columns dropped random-split
+            regression R² to <strong>0.693</strong> and unseen-state GroupKFold R² to <strong>0.163</strong>.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    col_kept, col_dropped = st.columns(2)
+    with col_kept:
+        st.markdown("**Kept Predictors (10 Leakage-Free Features)**")
+        st.dataframe(pd.DataFrame({"Feature": FEATURE_COLUMNS}), hide_index=True, width="stretch")
+    with col_dropped:
+        st.markdown("**Excluded Columns (Accounting & ID Leakage)**")
+        st.dataframe(
+            pd.DataFrame({"Excluded Column": LEAKY_COLUMNS + ["DISTRICT", "ASSESSMENT_UNIT"]}),
+            hide_index=True,
+            width="stretch",
+        )
+
+    st.markdown(
+        """
+        ### Official Data Sources & Working Reference Links
+        - **Central Ground Water Board (CGWB), Ministry of Jal Shakti:** [https://cgwb.gov.in](https://cgwb.gov.in)
+        - **India Groundwater Resource Estimation System (INGRES Portal):** [https://ingres.iith.ac.in](https://ingres.iith.ac.in)
+        - **Open Government Data Platform India (NDSAP License):** [https://www.data.gov.in](https://www.data.gov.in)
+        """
+    )
 
 st.divider()
-
 st.caption(
-    "Groundwater Availability Prediction System | "
-    "Machine Learning Project"
+    "INGRES Groundwater Extraction Risk Portal · Data sourced from Central Ground Water Board (CGWB), "
+    "Government of India under NDSAP · Built with scikit-learn, Plotly & Streamlit."
 )

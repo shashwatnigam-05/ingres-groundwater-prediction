@@ -1,186 +1,97 @@
-# INGRES Groundwater Availability Prediction
+# INGRES Groundwater Extraction Risk Classifier
 
-A machine learning system for predicting **Net Groundwater Availability for Future Use** using the INGRES (India Groundwater Resource Estimation System) assessment dataset published by the Central Ground Water Board (CGWB), Government of India.
+A leakage-free machine learning system that classifies **742 Indian districts** into official Central Ground Water Board (**CGWB**) extraction sustainability tiers using the **INGRES** (India Groundwater Resource Estimation System) dataset:
 
-The system trains multiple regression models, selects the best performer (Random Forest, R² = 0.9533), and provides both a command-line prediction interface and a [Streamlit](https://streamlit.io) web application.
+- **Safe** ($\le 70\%$ stage of extraction) — 548 districts
+- **Semi-Critical** ($70\% - 90\%$) — 72 districts
+- **Critical** ($90\% - 100\%$) — 23 districts
+- **Over-Exploited** ($> 100\%$) — 99 districts
 
-## Features
+---
 
-- End-to-end ML pipeline: preprocessing → model comparison → training → prediction
-- Four models evaluated: Linear Regression, Decision Tree, Random Forest, Gradient Boosting
-- Robust preprocessing: missing-value imputation, IQR outlier capping (features only), one-hot encoding
-- Path-independent design — no hardcoded local paths; dataset location is configurable
-- Streamlit web app with state/district/unit selection and automatic parameter retrieval
-- Command-line prediction script
-- Pytest test suite for the preprocessing module
+## Why We Audited & Refactored the Original Problem (Target Leakage Case Study)
 
-## Tech Stack
+In the raw CGWB INGRES summary dataset, `Net_GW_Availability_Future_Use_ham` is determined by an accounting identity:
 
-| Component | Technology |
-|-----------|-----------|
-| Language | Python 3.11+ |
-| Data processing | pandas · NumPy |
-| Machine learning | scikit-learn |
-| Visualisation | Matplotlib · Seaborn |
-| Web interface | Streamlit |
-| Model serialisation | joblib |
+$$\text{Net Availability} = \max\left(0,\; \text{Annual Extractable Resource} - \text{Industrial} - \text{Irrigation} - \text{Domestic Allocation}_{2025}\right)$$
 
-## Dataset
+This identity holds within $1\%$ across **452 of 742 districts (61%)**. Training a regression model on all 17 columns produced an inflated **$R^2 = 0.953$** because tree ensembles simply approximated the subtraction. When those accounting columns were removed, regression $R^2$ dropped to **0.693** on random splits and **0.163** on unseen states (`GroupKFold` by `STATE`).
 
-**Name:** INGRES Averaged Groundwater Dataset  
-**Source:** Central Ground Water Board (CGWB), Ministry of Jal Shakti, Government of India  
-**Publisher:** [data.gov.in](https://data.gov.in) — India's Open Government Data Platform  
-**License:** National Data Sharing and Accessibility Policy (NDSAP) — open for use, sharing, and redistribution with attribution  
-**Records:** 742 rows (state/district/assessment-unit summaries across India)  
-**Original columns:** 20 · **Columns used for modelling:** 17  
-**Target variable:** `Net_GW_Availability_Future_Use_ham`
+| Formulation | Predictors Passed to Model | 5-Fold Random CV | 5-Fold Unseen-State `GroupKFold` |
+|---|---|---|---|
+| **Original Regression (Leaky)** | All 17 columns (including Extractable Resource & Stage) | $R^2 = 0.946$ | $R^2 = 0.914$ |
+| **Honest Regression (Physical + Demand)** | Rainfall, Land Areas, Sectoral Extraction, State | $R^2 = 0.673$ | $R^2 = 0.163$ |
+| **Honest Regression (Physical Only)** | Rainfall, Land Areas, State | $R^2 = 0.693$ | $R^2 = 0.155$ |
 
-> **Attribution:** Dataset sourced from the Central Ground Water Board (CGWB), Government of India, via data.gov.in under the National Data Sharing and Accessibility Policy (NDSAP).
+### The Leakage-Free Classification Architecture
+To build a genuinely useful policy tool without target leakage:
+1. **Target (`Risk_Category`):** Official CGWB 4-tier classification derived from `Stage_of_Ground_Water_Extraction_pct`.
+2. **Kept Predictors (10 features):**
+   - *Physical & Geographical:* `STATE`, `Rainfall_mm`, `Recharge_Worthy_Area_Command_ha`, `Recharge_Worthy_Area_Total_ha`, `Hilly_Area_ha`, `Total_Geographical_Area_ha`
+   - *Sectoral Demand:* `Extraction_Domestic_ham`, `Extraction_Industrial_ham`, `Extraction_Irrigation_ham`, `Allocation_Domestic_2025_ham`
+3. **Excluded Columns:**
+   - *Algebraically Leaky:* `Annual_Ground_Water_Recharge_ham`, `Environmental_Flows_ham`, `Annual_Extractable_Ground_Water_Resource_ham`, `Total_Ground_Water_Extraction_ham`, `Stage_of_Ground_Water_Extraction_pct`, `Net_GW_Availability_Future_Use_ham`
+   - *Identifiers / Constant / Empty:* `DISTRICT` (740 unique names in 742 rows), `ASSESSMENT_UNIT` (constant `"District Summary"`), `Major_Quality_Parameters`, `Other_Quality_Parameters`
+4. **In-Fold Preprocessing (`IQRClipper` + `ColumnTransformer`):** Missing-value imputation, $1.5 \times \text{IQR}$ outlier clipping, `StandardScaler`, and `OneHotEncoder(handle_unknown="ignore")` are all fit strictly inside each training fold.
 
-### Obtaining the Dataset
-
-The CSV is not redistributed with this repository. Download it from data.gov.in and place it at:
-
-```
-data/INGRES_Averaged_Groundwater_Dataset.csv
-```
-
-Or set the `INGRES_DATA_PATH` environment variable to point to your copy.
+---
 
 ## Project Structure
 
-```
+```text
 ingres-groundwater-prediction/
-├── app.py                  # Streamlit web application
-├── train.py                # Convenience training entrypoint
-├── predict.py              # Convenience prediction entrypoint
-├── requirements.txt
+├── .streamlit/
+│   └── config.toml                # Warm editorial stone & forest-green theme
+├── assets/
+│   └── favicon.svg                # Custom SVG droplet favicon
 ├── data/
-│   └── INGRES_Averaged_Groundwater_Dataset.csv   # (download separately)
+│   └── INGRES_Averaged_Groundwater_Dataset.csv
 ├── results/
-│   ├── model_results.csv           # Model comparison metrics
-│   ├── groundwater_random_forest.pkl  # Saved model (regenerate with train.py)
-│   ├── actual_vs_predicted.png
-│   ├── feature_importance.png
-│   └── model_comparison.png
+│   ├── model_results.csv          # Hold-out, 5-Fold Stratified CV & Unseen-State GroupCV metrics
+│   ├── feature_importance.csv     # Aggregated Random Forest feature importances
+│   ├── model_comparison.png       # Classifier performance chart
+│   ├── actual_vs_predicted.png    # Held-out test confusion matrix
+│   └── feature_importance.png     # Top physical & demand drivers plot
 ├── src/
-│   ├── preprocessing.py    # Data loading and preprocessing module
-│   ├── model.py            # Model training and evaluation
-│   ├── predict.py          # CLI prediction logic
-│   └── visualization.py   # Plot generation
-├── screenshots/
-└── tests/
-    └── test_preprocessing.py   # Pytest tests (synthetic + real data)
+│   ├── preprocessing.py           # Target derivation, leakage removal & IQRClipper transformer
+│   ├── model.py                   # Pipeline builder, multi-model CV & training entrypoint
+│   ├── predict.py                 # Interactive CLI risk classifier with probability output
+│   └── visualization.py           # Generates compressed editorial charts in results/
+├── tests/
+│   └── test_preprocessing.py      # Pytest suite verifying zero leakage & in-fold clipping
+├── app.py                         # Responsive Streamlit web app
+├── train.py                       # CLI wrapper for src.model
+└── predict.py                     # CLI wrapper for src.predict
 ```
 
-## Setup
+---
 
-### Prerequisites
-- Python 3.11+
-- The INGRES dataset CSV in `data/`
+## Quickstart
 
-### Installation
-
+### 1. Create a virtual environment & install dependencies
 ```bash
-# 1. Clone the repository
-git clone <repo-url>
-cd ingres-groundwater-prediction
-
-# 2. Create and activate a virtual environment
 python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-
-# 3. Install dependencies
-pip install -r requirements.txt
-
-# 4. Place the dataset
-# Download from data.gov.in and save as:
-# data/INGRES_Averaged_Groundwater_Dataset.csv
+source .venv/bin/activate
+pip install -r requirements.txt pytest
 ```
 
-## Usage
-
-### Train the models
-
+### 2. Train models & regenerate evaluation plots
 ```bash
 python train.py
-# Optional: specify paths
-python train.py --data-path /path/to/dataset.csv --output-dir results/
+python -m src.visualization
 ```
 
-Trains all four models, prints a comparison table, and saves:
-- `results/model_results.csv` — metrics for all models
-- `results/groundwater_random_forest.pkl` — the trained Random Forest pipeline
-
-### Run the Streamlit web app
-
+### 3. Run the test suite
 ```bash
-python -m streamlit run app.py
-```
-
-Opens at [http://localhost:8501](http://localhost:8501). Select a state, district, and assessment unit — the app retrieves the matching parameters and displays a prediction.
-
-### Command-line prediction
-
-```bash
-python predict.py
-```
-
-Prompts for all input parameters interactively and displays the predicted net groundwater availability.
-
-### Environment Variables
-
-| Variable | Description |
-|----------|-------------|
-| `INGRES_DATA_PATH` | Override default CSV location (`data/INGRES_Averaged_Groundwater_Dataset.csv`) |
-
-## Running Tests
-
-```bash
-pip install pytest
 pytest tests/ -v
 ```
 
-The preprocessing tests use a synthetic in-memory dataset and run without the real CSV. An integration test (`test_real_dataset_if_available`) automatically skips if the CSV is not present.
-
-## Model Results
-
-Results on a held-out 20% test split (random_state=42):
-
-| Model | MAE (ham) | RMSE (ham) | R² |
-|-------|-----------|------------|----|
-| Linear Regression | 7,393.1 | 11,657.3 | 0.8348 |
-| Decision Tree | 4,966.6 | 9,150.9 | 0.8982 |
-| **Random Forest** | **2,925.9** | **6,197.2** | **0.9533** |
-| Gradient Boosting | 3,349.9 | 6,210.6 | 0.9531 |
-
-> Metrics are from the saved `results/model_results.csv`. To independently reproduce them, delete the `.pkl` file and run `python train.py`.
-
-### Top Predictors (Random Forest Feature Importance)
-
-1. Annual Groundwater Recharge
-2. Stage of Groundwater Extraction
-3. Annual Extractable Groundwater Resource
-4. Total Groundwater Extraction
-
-## Security Note — Pickle Files
-
-The saved model (`results/groundwater_random_forest.pkl`) is a joblib-serialised scikit-learn Pipeline. **Only load `.pkl` files you generated yourself.** Untrusted pickle files can execute arbitrary code on load. To regenerate the model from scratch:
-
+### 4. Launch the Streamlit application
 ```bash
-rm results/groundwater_random_forest.pkl
-python train.py
+streamlit run app.py
 ```
 
-## Future Scope
+---
 
-- Integration with real-time groundwater monitoring sensors
-- Time-series groundwater trend modelling
-- GIS-based geographic visualisation of predictions
-- Automated groundwater risk classification
-- Cloud deployment with periodic model retraining
-
-## Acknowledgements
-
-- **Dataset:** Central Ground Water Board (CGWB), Ministry of Jal Shakti, Government of India — published via [data.gov.in](https://data.gov.in) under NDSAP
-- **Libraries:** scikit-learn, pandas, NumPy, Streamlit, Matplotlib, Seaborn, joblib
+## Data Attribution
+- **Source:** Central Ground Water Board ([CGWB](https://cgwb.gov.in)), Ministry of Jal Shakti, Government of India — [INGRES Portal](https://ingres.iith.ac.in) via [data.gov.in](https://www.data.gov.in) under the National Data Sharing and Accessibility Policy (NDSAP).
