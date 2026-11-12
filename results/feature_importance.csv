@@ -1,0 +1,11 @@
+Feature,Importance
+STATE (Regional Hydrogeology),0.1709
+Rainfall_mm,0.1658
+Extraction_Irrigation_ham,0.1337
+Allocation_Domestic_2025_ham,0.0857
+Extraction_Domestic_ham,0.0815
+Recharge_Worthy_Area_Total_ha,0.0794
+Total_Geographical_Area_ha,0.0792
+Recharge_Worthy_Area_Command_ha,0.0744
+Extraction_Industrial_ham,0.0732
+Hilly_Area_ha,0.056
