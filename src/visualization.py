@@ -1,201 +1,116 @@
-import pandas as pd
-import matplotlib.pyplot as plt
+"""
+INGRES Groundwater Risk Classification — Visualization Generator.
+
+Generates compressed, publication-styled evaluation plots using an earthy
+stone-and-forest palette (matching the web dashboard):
+  1. results/model_comparison.png     — Classifier Weighted F1 & CV Accuracy
+  2. results/actual_vs_predicted.png  — Normalized Confusion Matrix on held-out test split
+  3. results/feature_importance.png   — Aggregated Random Forest Feature Importance
+"""
+from pathlib import Path
 import joblib
-
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import r2_score
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.pipeline import Pipeline
-from sklearn.compose import ColumnTransformer
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from src.model import extract_feature_importances, train
+from src.preprocessing import RISK_CATEGORIES, get_feature_target_split, load_and_preprocess
+
+PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+RESULTS_DIR = PROJECT_ROOT / "results"
+
+# Warm editorial palette (no neon/AI blue)
+BG_COLOR = "#FAF8F5"
+PANEL_COLOR = "#F2EFE9"
+TEXT_COLOR = "#1C1917"
+MUTED_COLOR = "#57534E"
+PRIMARY_GREEN = "#2D6A4F"
+AMBER_ACCENT = "#B45309"
+TERRACOTTA = "#9A3412"
+GRID_COLOR = "#E5E0D8"
 
 
-# ==================================================
-# 1. MODEL PERFORMANCE COMPARISON
-# ==================================================
-
-results = pd.read_csv("results/model_results.csv")
-
-print("Model results:")
-print(results)
-
-plt.figure(figsize=(10, 6))
-
-plt.bar(results["Model"], results["R2 Score"])
-
-plt.xlabel("ML Model")
-plt.ylabel("R² Score")
-plt.title("ML Model Performance Comparison")
-
-plt.ylim(0, 1)
-
-plt.xticks(rotation=20)
-
-plt.tight_layout()
-
-plt.savefig("results/model_comparison.png", dpi=300)
+def apply_editorial_style():
+    plt.rcParams.update({
+        "figure.facecolor": BG_COLOR,
+        "axes.facecolor": PANEL_COLOR,
+        "axes.edgecolor": GRID_COLOR,
+        "axes.labelcolor": TEXT_COLOR,
+        "xtick.color": MUTED_COLOR,
+        "ytick.color": MUTED_COLOR,
+        "text.color": TEXT_COLOR,
+        "font.size": 10,
+        "axes.titlesize": 12,
+        "axes.titleweight": "bold",
+    })
 
 
+def generate_plots(data_path: Path = None, output_dir: Path = None):
+    output_dir = Path(output_dir or RESULTS_DIR)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    apply_editorial_style()
+
+    results_csv = output_dir / "model_results.csv"
+    model_pkl = output_dir / "groundwater_random_forest.pkl"
+    if not results_csv.exists() or not model_pkl.exists():
+        train(data_path=data_path, output_dir=output_dir, verbose=False)
+
+    results = pd.read_csv(results_csv)
+    pipeline = joblib.load(model_pkl)
+
+    # 1. Model Comparison Plot
+    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    x = np.arange(len(results))
+    width = 0.36
+    ax.bar(x - width / 2, results["Weighted F1"], width, label="Test Weighted F1", color=PRIMARY_GREEN)
+    ax.bar(x + width / 2, results["CV Accuracy (5-Fold)"], width, label="5-Fold CV Accuracy", color=AMBER_ACCENT)
+    ax.set_xticks(x)
+    ax.set_xticklabels(results["Model"], rotation=15, ha="right")
+    ax.set_ylim(0, 1.05)
+    ax.set_ylabel("Score")
+    ax.set_title("CGWB Risk Classification — Model Comparison (Leakage-Free)")
+    ax.grid(axis="y", color=GRID_COLOR, linestyle="--", linewidth=0.7)
+    ax.legend(frameon=False)
+    fig.tight_layout()
+    fig.savefig(output_dir / "model_comparison.png", dpi=140)
+    plt.close(fig)
+
+    # 2. Confusion Matrix (saved to actual_vs_predicted.png for compatibility)
+    df = load_and_preprocess(data_path=data_path, verbose=False)
+    X, y = get_feature_target_split(df)
+    _, X_test, _, y_test = train_test_split(
+        X, y, test_size=0.20, random_state=42, stratify=y if y.value_counts().min() >= 2 else None
+    )
+    y_pred = pipeline.predict(X_test)
+    labels = [c for c in RISK_CATEGORIES if c in set(y_test) | set(y_pred)]
+    cm = confusion_matrix(y_test, y_pred, labels=labels)
+
+    fig, ax = plt.subplots(figsize=(6.8, 5.8))
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=labels)
+    disp.plot(ax=ax, cmap="YlGn", colorbar=False, values_format="d")
+    ax.set_title("Actual vs. Predicted CGWB Risk Category (Held-Out Test Split)")
+    ax.set_xlabel("Predicted Category")
+    ax.set_ylabel("Actual CGWB Category")
+    plt.xticks(rotation=15)
+    fig.tight_layout()
+    fig.savefig(output_dir / "actual_vs_predicted.png", dpi=140)
+    plt.close(fig)
+
+    # 3. Feature Importance Plot
+    imp_df = extract_feature_importances(pipeline)
+    if not imp_df.empty:
+        top_imp = imp_df.head(10).iloc[::-1]
+        fig, ax = plt.subplots(figsize=(8.2, 4.8))
+        ax.barh(top_imp["Feature"], top_imp["Importance"], color=PRIMARY_GREEN, height=0.62)
+        ax.set_xlabel("Relative Importance (Gini Reduction)")
+        ax.set_title("Random Forest Feature Importance — Physical & Demand Drivers")
+        ax.grid(axis="x", color=GRID_COLOR, linestyle="--", linewidth=0.7)
+        fig.tight_layout()
+        fig.savefig(output_dir / "feature_importance.png", dpi=140)
+        plt.close(fig)
 
 
-# ==================================================
-# 2. ACTUAL VS PREDICTED
-# ==================================================
-
-df = pd.read_csv(
-    "data/INGRES_Averaged_Groundwater_Dataset.csv"
-)
-
-df = df.drop(
-    columns=[
-        "Major_Quality_Parameters",
-        "Other_Quality_Parameters"
-    ]
-)
-
-target_column = "Net_GW_Availability_Future_Use_ham"
-
-X = df.drop(columns=[target_column])
-y = df[target_column]
-
-X_train, X_test, y_train, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.20,
-    random_state=42
-)
-
-categorical_columns = X.select_dtypes(
-    include=["object", "string"]
-).columns.tolist()
-
-numerical_columns = X.select_dtypes(
-    include=["number"]
-).columns.tolist()
-
-numerical_pipeline = Pipeline(
-    steps=[
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler())
-    ]
-)
-
-categorical_pipeline = Pipeline(
-    steps=[
-        ("imputer", SimpleImputer(strategy="most_frequent")),
-        ("encoder", OneHotEncoder(
-            handle_unknown="ignore",
-            drop="first"
-        ))
-    ]
-)
-
-preprocessor = ColumnTransformer(
-    transformers=[
-        ("numerical", numerical_pipeline, numerical_columns),
-        ("categorical", categorical_pipeline, categorical_columns)
-    ]
-)
-
-model = Pipeline(
-    steps=[
-        ("preprocessor", preprocessor),
-        ("model", RandomForestRegressor(
-            n_estimators=200,
-            random_state=42
-        ))
-    ]
-)
-
-model.fit(X_train, y_train)
-
-y_pred = model.predict(X_test)
-
-
-# Plot
-
-plt.figure(figsize=(8, 8))
-
-plt.scatter(
-    y_test,
-    y_pred,
-    alpha=0.7
-)
-
-plt.xlabel("Actual Groundwater Availability (ham)")
-plt.ylabel("Predicted Groundwater Availability (ham)")
-plt.title("Actual vs Predicted Groundwater Availability")
-
-# Perfect prediction line
-min_value = min(y_test.min(), y_pred.min())
-max_value = max(y_test.max(), y_pred.max())
-
-plt.plot(
-    [min_value, max_value],
-    [min_value, max_value],
-    linestyle="--"
-)
-
-plt.tight_layout()
-
-plt.savefig(
-    "results/actual_vs_predicted.png",
-    dpi=300
-)
-
-
-
-print("\nActual vs Predicted plot saved.")
-print("R²:", round(r2_score(y_test, y_pred), 4))
-
-
-# ==================================================
-# 3. FEATURE IMPORTANCE
-# ==================================================
-
-rf_model = model.named_steps["model"]
-
-feature_names = (
-    model
-    .named_steps["preprocessor"]
-    .get_feature_names_out()
-)
-
-importance = rf_model.feature_importances_
-
-feature_importance = pd.DataFrame({
-    "Feature": feature_names,
-    "Importance": importance
-})
-
-feature_importance = feature_importance.sort_values(
-    by="Importance",
-    ascending=False
-)
-
-top_features = feature_importance.head(15)
-
-print("\nTop 15 Important Features:")
-print(top_features.to_string(index=False))
-
-
-plt.figure(figsize=(10, 7))
-
-plt.barh(
-    top_features["Feature"][::-1],
-    top_features["Importance"][::-1]
-)
-
-plt.xlabel("Feature Importance")
-plt.ylabel("Feature")
-plt.title("Top 15 Features Affecting Groundwater Availability")
-
-plt.tight_layout()
-
-plt.savefig(
-    "results/feature_importance.png",
-    dpi=300
-)
-
-print("\nFeature importance plot saved.")
+if __name__ == "__main__":
+    generate_plots()
