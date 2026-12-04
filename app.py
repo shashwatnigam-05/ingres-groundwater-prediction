@@ -24,6 +24,17 @@ from src.chatbot import (
     get_configured_api_key,
     save_api_key_to_env,
 )
+from src.dynamic_data import (
+    harmonize_uploaded_dataset,
+    simulate_district_with_live_rainfall,
+    sync_state_or_subset_with_live_rainfall,
+)
+from src.explainability import (
+    build_local_explanation_chart,
+    compute_local_feature_attribution,
+    generate_district_policy_brief_md,
+    optimize_path_to_safe,
+)
 from src.india_map import (
     RISK_BADGE_THEME,
     RISK_COLORS,
@@ -50,10 +61,11 @@ IMPORTANCE_CSV_PATH = PROJECT_ROOT / "results" / "feature_importance.csv"
 VALID_PAGES = {
     "dashboard": "National Groundwater Dashboard",
     "assistant": "AI Groundwater Assistant",
-    "classifier": "District Risk Classifier",
+    "classifier": "District Risk Classifier & XAI",
     "analytics": "District Explorer & Data Table",
     "performance": "Model Performance Audit",
     "methodology": "Methodology & Data Sources",
+    "dynamic": "Dynamic Dataset & Live API Sync",
 }
 
 query_params = st.query_params
@@ -482,7 +494,7 @@ def get_feature_importances():
 
 
 try:
-    df = get_dataset_with_coords()
+    df_base = get_dataset_with_coords()
     geojson_data = get_geojson()
     model = get_trained_model()
     results_df = get_model_results()
@@ -494,15 +506,22 @@ except Exception as load_err:
     )
     st.stop()
 
+if "active_df" not in st.session_state:
+    st.session_state["active_df"] = df_base
+if "active_dataset_label" not in st.session_state:
+    st.session_state["active_dataset_label"] = "Official CGWB INGRES Baseline (742 Districts)"
+
+df = st.session_state["active_df"]
+
 
 # ============================================================
 # INTERACTIVE REGION CLICK POP-UP DIALOG
 # Pops up automatically whenever a user clicks a region on the map!
 # ============================================================
-@st.dialog("Clicked Region — CGWB Groundwater Profile", width="large")
+@st.dialog("Clicked Region — CGWB Groundwater Profile, XAI & Live Satellite Sync", width="large")
 def show_region_popup(dist_name: str, state_name: str, geo_id: str = ""):
     matched = df[(df["DISTRICT"].str.lower() == dist_name.lower()) & (df["STATE"].str.lower() == state_name.lower())]
-    if matched.empty and geo_id:
+    if matched.empty and geo_id and "GEO_ID" in df.columns:
         matched = df[df["GEO_ID"] == geo_id]
 
     if matched.empty:
@@ -510,7 +529,7 @@ def show_region_popup(dist_name: str, state_name: str, geo_id: str = ""):
             f"""
             <div class="empty-state-box">
                 <div class="empty-state-title">{dist_name} ({state_name})</div>
-                <p>Status: <strong>No Information in INGRES Dataset</strong> (shown in uncolored Grey on the map).</p>
+                <p>Status: <strong>No Information in Active Dataset</strong> (shown in uncolored Grey on the map).</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -521,14 +540,9 @@ def show_region_popup(dist_name: str, state_name: str, geo_id: str = ""):
     cat = str(row[TARGET_COLUMN])
     bg_c, fg_c, border_c, badge_txt = RISK_BADGE_THEME.get(cat, RISK_BADGE_THEME["No Data"])
 
-    # Also compute live ML prediction for this clicked region
-    input_payload = {col: float(row[col]) for col in NUMERICAL_FEATURES}
-    input_payload["STATE"] = str(row["STATE"])
-    input_df = pd.DataFrame([input_payload])
-    pred_class = str(model.predict(input_df)[0])
-    probs = model.predict_proba(input_df)[0]
-    prob_map = dict(zip(model.classes_, probs))
-    top_conf = prob_map.get(pred_class, 0.0) * 100.0
+    # Compute live ML prediction & local XAI attribution for this clicked region
+    attr_df, pred_class, top_conf = compute_local_feature_attribution(row, df_base, model)
+    pathways = optimize_path_to_safe(row, model)
 
     st.markdown(
         f"""
@@ -572,51 +586,139 @@ def show_region_popup(dist_name: str, state_name: str, geo_id: str = ""):
         unsafe_allow_html=True,
     )
 
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown("**Physical & Recharge Parameters**")
-        st.dataframe(
-            pd.DataFrame({
-                "Parameter": [
-                    "Total Geographical Area (ha)",
-                    "Recharge-Worthy Area — Total (ha)",
-                    "Recharge-Worthy Area — Command (ha)",
-                    "Annual Groundwater Recharge (ham)",
-                    "Annual Extractable Resource (ham)",
-                ],
-                "Value": [
-                    f"{row['Total_Geographical_Area_ha']:,.0f}",
-                    f"{row['Recharge_Worthy_Area_Total_ha']:,.0f}",
-                    f"{row['Recharge_Worthy_Area_Command_ha']:,.0f}",
-                    f"{row['Annual_Ground_Water_Recharge_ham']:,.1f}",
-                    f"{row['Annual_Extractable_Ground_Water_Resource_ham']:,.1f}",
-                ],
-            }),
-            hide_index=True,
+    tab_profile, tab_xai, tab_live = st.tabs([
+        "📊 Hydrological Profile",
+        "🧠 Explainable AI (XAI) & Path-to-Safe",
+        "🛰️ Live Satellite Rainfall Sync",
+    ])
+
+    with tab_profile:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Physical & Recharge Parameters**")
+            st.dataframe(
+                pd.DataFrame({
+                    "Parameter": [
+                        "Total Geographical Area (ha)",
+                        "Recharge-Worthy Area — Total (ha)",
+                        "Recharge-Worthy Area — Command (ha)",
+                        "Annual Groundwater Recharge (ham)",
+                        "Annual Extractable Resource (ham)",
+                    ],
+                    "Value": [
+                        f"{row['Total_Geographical_Area_ha']:,.0f}",
+                        f"{row['Recharge_Worthy_Area_Total_ha']:,.0f}",
+                        f"{row['Recharge_Worthy_Area_Command_ha']:,.0f}",
+                        f"{row['Annual_Ground_Water_Recharge_ham']:,.1f}",
+                        f"{row['Annual_Extractable_Ground_Water_Resource_ham']:,.1f}",
+                    ],
+                }),
+                hide_index=True,
+                width="stretch",
+            )
+        with c2:
+            st.markdown("**Sectoral Extraction Breakdown**")
+            st.dataframe(
+                pd.DataFrame({
+                    "Parameter": [
+                        "Irrigation Extraction (ham)",
+                        "Domestic Extraction (ham)",
+                        "Industrial Extraction (ham)",
+                        "Domestic Allocation 2025 (ham)",
+                        "Total Extraction (ham)",
+                    ],
+                    "Value": [
+                        f"{row['Extraction_Irrigation_ham']:,.1f}",
+                        f"{row['Extraction_Domestic_ham']:,.1f}",
+                        f"{row['Extraction_Industrial_ham']:,.1f}",
+                        f"{row['Allocation_Domestic_2025_ham']:,.1f}",
+                        f"{row['Total_Ground_Water_Extraction_ham']:,.1f}",
+                    ],
+                }),
+                hide_index=True,
+                width="stretch",
+            )
+
+    with tab_xai:
+        st.plotly_chart(
+            build_local_explanation_chart(attr_df, str(row["DISTRICT"]), pred_class),
+            use_container_width=True,
+            key=f"popup_xai_{row['STATE']}_{row['DISTRICT']}",
+        )
+        st.markdown("**Counterfactual 'Path-to-Safe' Policy Optimizer**")
+        pathway_rows = pd.DataFrame([
+            {
+                "Policy Pathway": p.pathway_name,
+                "Actionable Intervention": p.lever_description,
+                "Resulting Stage (%)": f"{p.resulting_stage_pct:.1f}%",
+                "Resulting CGWB Tier": p.resulting_cgwb_tier,
+                "Resulting ML Tier": f"{p.resulting_ml_tier} ({p.resulting_ml_confidence_pct:.1f}%)",
+            }
+            for p in pathways
+        ])
+        st.dataframe(pathway_rows, hide_index=True, width="stretch")
+
+        brief_md = generate_district_policy_brief_md(row, attr_df, pathways, pred_class, top_conf)
+        st.download_button(
+            label=f"📥 Download Executive Policy Brief ({row['DISTRICT']}.md)",
+            data=brief_md,
+            file_name=f"CGWB_Policy_Brief_{row['STATE']}_{row['DISTRICT']}.md".replace(" ", "_"),
+            mime="text/markdown",
             width="stretch",
         )
-    with c2:
-        st.markdown("**Sectoral Extraction Breakdown**")
-        st.dataframe(
-            pd.DataFrame({
-                "Parameter": [
-                    "Irrigation Extraction (ham)",
-                    "Domestic Extraction (ham)",
-                    "Industrial Extraction (ham)",
-                    "Domestic Allocation 2025 (ham)",
-                    "Total Extraction (ham)",
-                ],
-                "Value": [
-                    f"{row['Extraction_Irrigation_ham']:,.1f}",
-                    f"{row['Extraction_Domestic_ham']:,.1f}",
-                    f"{row['Extraction_Industrial_ham']:,.1f}",
-                    f"{row['Allocation_Domestic_2025_ham']:,.1f}",
-                    f"{row['Total_Ground_Water_Extraction_ham']:,.1f}",
-                ],
-            }),
-            hide_index=True,
-            width="stretch",
+
+    with tab_live:
+        st.caption(
+            f"Queries Open-Meteo Archive Satellite Precipitation API at **{row['LAT']:.2f}° N, {row['LON']:.2f}° E** "
+            "and recomputes groundwater recharge, extraction stage, and Random Forest classification."
         )
+        sync_yr = st.selectbox(
+            "Satellite Observation Year",
+            options=[2025, 2024, 2023, 2022],
+            index=1,
+            key=f"popup_sync_yr_{row['DISTRICT']}",
+        )
+        if st.button(
+            f"🛰️ Fetch {sync_yr} Satellite Rainfall & Re-Evaluate {row['DISTRICT']}",
+            type="primary",
+            width="stretch",
+            key=f"popup_sync_btn_{row['DISTRICT']}",
+        ):
+            sync_res, _ = simulate_district_with_live_rainfall(row, model=model, year=int(sync_yr))
+            st.success(
+                f"Synced **{sync_res.district}** ({sync_res.year}): Satellite Rainfall = **{sync_res.live_rainfall_mm:,.1f} mm** "
+                f"({sync_res.rainfall_delta_pct:+.1f}% vs. CGWB baseline {sync_res.baseline_rainfall_mm:,.1f} mm)."
+            )
+            st.dataframe(
+                pd.DataFrame({
+                    "Metric": [
+                        "Annual Rainfall (mm)",
+                        "Monsoon Rainfall Jun–Sep (mm)",
+                        "Non-Monsoon Rainfall (mm)",
+                        "CGWB Extraction Stage (%)",
+                        "CGWB Risk Category",
+                        "ML Classifier Prediction",
+                    ],
+                    "CGWB Baseline": [
+                        f"{sync_res.baseline_rainfall_mm:,.1f} mm",
+                        "—",
+                        "—",
+                        f"{sync_res.baseline_stage_pct:.1f}%",
+                        sync_res.baseline_cgwb_tier,
+                        sync_res.baseline_ml_tier,
+                    ],
+                    f"{sync_yr} Live Satellite Sync": [
+                        f"{sync_res.live_rainfall_mm:,.1f} mm ({sync_res.rainfall_delta_pct:+.1f}%)",
+                        f"{sync_res.monsoon_rainfall_mm:,.1f} mm",
+                        f"{sync_res.non_monsoon_rainfall_mm:,.1f} mm",
+                        f"{sync_res.live_stage_pct:.1f}%",
+                        sync_res.live_cgwb_tier,
+                        f"{sync_res.live_ml_tier} ({sync_res.live_ml_confidence_pct:.1f}%)",
+                    ],
+                }),
+                hide_index=True,
+                width="stretch",
+            )
 
 
 def handle_map_click_event(event_data, map_key: str):
@@ -678,7 +780,8 @@ if requested_page != "dashboard":
             <div class="resource-links" style="margin-top:0;">
                 <a href="?page=dashboard" target="_self">Main Dashboard</a>
                 <a href="?page=assistant" target="_self">💬 AI Assistant</a>
-                <a href="?page=classifier" target="_self">1. Risk Classifier</a>
+                <a href="?page=dynamic" target="_self">🛰️ Dynamic Data & Sync</a>
+                <a href="?page=classifier" target="_self">1. Risk Classifier & XAI</a>
                 <a href="?page=analytics" target="_self">2. District Explorer</a>
                 <a href="?page=performance" target="_self">3. Model Audit</a>
                 <a href="?page=methodology" target="_self">4. Methodology</a>
@@ -688,23 +791,37 @@ if requested_page != "dashboard":
         unsafe_allow_html=True,
     )
 
+# Show Active Dataset status bar if a custom upload or live satellite sync is active
+active_ds_label = st.session_state.get("active_dataset_label", "Official CGWB INGRES Baseline (742 Districts)")
+if active_ds_label != "Official CGWB INGRES Baseline (742 Districts)":
+    b_col1, b_col2 = st.columns([4.0, 1.2])
+    with b_col1:
+        st.info(f"🛰️ **Active Dynamic Dataset:** `{active_ds_label}` ({len(df)} districts loaded across {df['STATE'].nunique()} states/UTs).")
+    with b_col2:
+        if st.button("Reset to CGWB 742-District Baseline", width="stretch"):
+            st.session_state["active_df"] = df_base
+            st.session_state["active_dataset_label"] = "Official CGWB INGRES Baseline (742 Districts)"
+            st.rerun()
+
 
 # ============================================================
 # MAIN LANDING PAGE: SINGLE-PAGE EXECUTIVE DASHBOARD (`?page=dashboard`)
 # ============================================================
 if requested_page == "dashboard":
     st.markdown(
-        """
+        f"""
         <div class="editorial-header">
             <div class="editorial-kicker">Central Ground Water Board (CGWB) · INGRES National Portal</div>
             <h1 class="editorial-title">India Groundwater Extraction Risk Dashboard</h1>
             <p class="editorial-subtitle">
-                District-level political & boundary monitoring across <strong>742 Indian districts</strong>.
-                Click any region on the map to pop up its full groundwater profile, or open a dedicated module page below.
+                District-level political & boundary monitoring across <strong>{len(df)} Indian districts</strong>
+                (Active source: <em>{active_ds_label}</em>).
+                Click any region on the map to pop up its full groundwater profile, Local Explainable AI (XAI) drivers, and Live Satellite Rainfall Sync.
             </p>
             <div class="resource-links">
                 <a href="?page=assistant" target="_self">💬 Open AI Groundwater Assistant →</a>
-                <a href="?page=classifier" target="_self">Open Risk Classifier →</a>
+                <a href="?page=dynamic" target="_self">🛰️ Dynamic Dataset & Live Satellite Sync →</a>
+                <a href="?page=classifier" target="_self">Open Risk Classifier & XAI →</a>
                 <a href="?page=analytics" target="_self">Open District Explorer →</a>
                 <a href="?page=performance" target="_self">Open Model Performance →</a>
                 <a href="?page=methodology" target="_self">Open Methodology & Leakage Audit →</a>
@@ -722,22 +839,22 @@ if requested_page == "dashboard":
         <div class="kpi-grid">
             <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Safe']};">
                 <div class="kpi-label">Safe Districts (&le; 70%)</div>
-                <div class="kpi-value" style="color:{RISK_COLORS['Safe']};">{safe_n} <span style="font-size:0.92rem; font-weight:600;">({safe_n / len(df) * 100:.1f}%)</span></div>
+                <div class="kpi-value" style="color:{RISK_COLORS['Safe']};">{safe_n} <span style="font-size:0.92rem; font-weight:600;">({safe_n / max(len(df), 1) * 100:.1f}%)</span></div>
                 <div class="kpi-sub">Blue region boundary on map</div>
             </div>
             <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Semi-Critical']};">
                 <div class="kpi-label">Semi-Critical (70% – 90%)</div>
-                <div class="kpi-value" style="color:#B45309;">{semi_n} <span style="font-size:0.92rem; font-weight:600;">({semi_n / len(df) * 100:.1f}%)</span></div>
+                <div class="kpi-value" style="color:#B45309;">{semi_n} <span style="font-size:0.92rem; font-weight:600;">({semi_n / max(len(df), 1) * 100:.1f}%)</span></div>
                 <div class="kpi-sub">Yellow region boundary on map</div>
             </div>
             <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Critical']};">
                 <div class="kpi-label">Critical (90% – 100%)</div>
-                <div class="kpi-value" style="color:{RISK_COLORS['Critical']};">{crit_n} <span style="font-size:0.92rem; font-weight:600;">({crit_n / len(df) * 100:.1f}%)</span></div>
+                <div class="kpi-value" style="color:{RISK_COLORS['Critical']};">{crit_n} <span style="font-size:0.92rem; font-weight:600;">({crit_n / max(len(df), 1) * 100:.1f}%)</span></div>
                 <div class="kpi-sub">Orange region boundary on map</div>
             </div>
             <div class="kpi-card" style="border-left: 4px solid {RISK_COLORS['Over-Exploited']};">
                 <div class="kpi-label">Over-Exploited (&gt; 100%)</div>
-                <div class="kpi-value" style="color:{RISK_COLORS['Over-Exploited']};">{over_n} <span style="font-size:0.92rem; font-weight:600;">({over_n / len(df) * 100:.1f}%)</span></div>
+                <div class="kpi-value" style="color:{RISK_COLORS['Over-Exploited']};">{over_n} <span style="font-size:0.92rem; font-weight:600;">({over_n / max(len(df), 1) * 100:.1f}%)</span></div>
                 <div class="kpi-sub">Red region boundary on map</div>
             </div>
         </div>
@@ -750,16 +867,16 @@ if requested_page == "dashboard":
         f"""
         <div class="portal-grid">
             <a class="portal-card" href="?page=classifier" target="_self">
-                <div class="portal-card-title">1. District Risk Classifier</div>
+                <div class="portal-card-title">1. District Risk Classifier & XAI</div>
                 <div class="portal-card-desc">
-                    Predict CGWB sustainability tiers for any Indian district or simulate custom rainfall & extraction scenarios.
+                    Predict CGWB tiers with Local Explainable AI (XAI) feature attribution and automated Path-to-Safe policy optimization.
                 </div>
-                <div class="portal-card-cta">Open Classifier Page →</div>
+                <div class="portal-card-cta">Open Classifier & XAI →</div>
             </a>
             <a class="portal-card" href="?page=analytics" target="_self">
                 <div class="portal-card-title">2. District Explorer & Data</div>
                 <div class="portal-card-desc">
-                    Filter all 742 districts by State, Risk Category, or name with synchronized map highlighting and CSV metrics.
+                    Filter all {len(df)} districts by State, Risk Category, or name with synchronized map highlighting and CSV metrics.
                 </div>
                 <div class="portal-card-cta">Open Explorer Page →</div>
             </a>
@@ -783,6 +900,13 @@ if requested_page == "dashboard":
                     Ask questions in plain English about any district, compare cities, or run live "What-If" ML policy simulations with map sync.
                 </div>
                 <div class="portal-card-cta">Launch AI Chatbot →</div>
+            </a>
+            <a class="portal-card" href="?page=dynamic" target="_self">
+                <div class="portal-card-title">6. 🛰️ Dynamic Data & Live Sync</div>
+                <div class="portal-card-desc">
+                    Sync live Open-Meteo satellite precipitation (mm) or upload fresh CGWB / INGRES CSV & Excel assessment reports.
+                </div>
+                <div class="portal-card-cta">Open Dynamic Data Hub →</div>
             </a>
         </div>
         """,
@@ -1222,6 +1346,76 @@ elif requested_page == "classifier":
             st.markdown("**Predicted Class Probability Distribution**")
             st.dataframe(prob_rows, hide_index=True, width="stretch")
 
+            # Construct row for Local Explainable AI (XAI) & Counterfactual Optimizer
+            if mode == "Select Existing District" and not matched.empty:
+                xai_row = matched.iloc[0]
+            else:
+                est_tot_ext = (
+                    input_payload["Extraction_Domestic_ham"]
+                    + input_payload["Extraction_Industrial_ham"]
+                    + input_payload["Extraction_Irrigation_ham"]
+                )
+                est_rech = max((input_payload["Rainfall_mm"] / 1000.0) * input_payload["Recharge_Worthy_Area_Total_ha"] * 0.18, 1.0)
+                est_extr = max(est_rech * 0.92, 1.0)
+                est_stg = (est_tot_ext / est_extr) * 100.0
+                xai_row = pd.Series({
+                    **input_payload,
+                    "DISTRICT": district or "Custom Scenario",
+                    "LAT": 22.97,
+                    "LON": 78.65,
+                    "Annual_Ground_Water_Recharge_ham": est_rech,
+                    "Annual_Extractable_Ground_Water_Resource_ham": est_extr,
+                    "Total_Ground_Water_Extraction_ham": est_tot_ext,
+                    STAGE_COLUMN: est_stg,
+                    "Net_GW_Availability_Future_Use_ham": max(est_extr - est_tot_ext, 0.0),
+                    TARGET_COLUMN: pred_class,
+                })
+
+            attr_df, _, _ = compute_local_feature_attribution(xai_row, df_base, model)
+            pathways = optimize_path_to_safe(xai_row, model)
+
+            st.divider()
+            st.markdown("#### 🧠 Per-District Explainable AI (XAI) & Counterfactual 'Path-to-Safe' Optimizer")
+            st.caption(
+                "Shows the exact marginal contribution (in percentage points) of each physical and demand parameter "
+                "compared against India's Safe-district median benchmark, followed by the minimum policy intervention required to reach `Safe`."
+            )
+            st.plotly_chart(
+                build_local_explanation_chart(attr_df, str(xai_row["DISTRICT"]), pred_class),
+                use_container_width=True,
+                key="classifier_xai_chart",
+            )
+            st.dataframe(
+                attr_df[["Feature", "District Value", "Safe Benchmark", "Comparison", "Explanation"]],
+                hide_index=True,
+                width="stretch",
+            )
+
+            st.markdown("**Automated Counterfactual 'Path-to-Safe' Policy Pathways**")
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "Policy Pathway": p.pathway_name,
+                        "Recommended Intervention": p.lever_description,
+                        "Resulting Stage (%)": f"{p.resulting_stage_pct:.1f}%",
+                        "Resulting CGWB Tier": p.resulting_cgwb_tier,
+                        "Resulting ML Prediction": f"{p.resulting_ml_tier} ({p.resulting_ml_confidence_pct:.1f}%)",
+                    }
+                    for p in pathways
+                ]),
+                hide_index=True,
+                width="stretch",
+            )
+
+            brief_md = generate_district_policy_brief_md(xai_row, attr_df, pathways, pred_class, top_conf)
+            st.download_button(
+                label=f"📥 Download Executive Policy Brief ({xai_row['DISTRICT']}.md)",
+                data=brief_md,
+                file_name=f"CGWB_Policy_Brief_{state}_{xai_row['DISTRICT']}.md".replace(" ", "_"),
+                mime="text/markdown",
+                width="stretch",
+            )
+
     st.markdown("#### Selected District Region Boundary on Political Map (Click region for pop-up)")
     render_legend_strip()
     fig_cls_map = build_india_risk_map(
@@ -1455,6 +1649,223 @@ elif requested_page == "methodology":
         - **Open Government Data Platform India (NDSAP License):** [https://www.data.gov.in](https://www.data.gov.in)
         """
     )
+
+
+# ============================================================
+# SUB-PAGE 5: DYNAMIC DATASET & LIVE SATELLITE SYNC (`?page=dynamic`)
+# ============================================================
+elif requested_page == "dynamic":
+    st.header("🛰️ Dynamic Dataset Engine & Live Satellite Rainfall Sync")
+    st.write(
+        "Update the portal's groundwater dataset in real time using either **Live Open-Meteo Satellite Precipitation APIs** "
+        "(zero API key required) or by **uploading a custom CGWB / INGRES CSV or Excel (`.csv`, `.xlsx`) assessment report**."
+    )
+
+    dyn_tab1, dyn_tab2 = st.tabs([
+        "🛰️ 1. Live Satellite & Weather Rainfall Sync (Open-Meteo API)",
+        "📂 2. Upload Custom CGWB / INGRES Dataset (.csv / .xlsx)",
+    ])
+
+    with dyn_tab1:
+        st.subheader("Live Open-Meteo Satellite Precipitation & Recharge Sync")
+        st.caption(
+            "Queries daily precipitation observations (`precipitation_sum`) from the Open-Meteo Historical/Archive API "
+            "at each district's exact GeoJSON coordinates (`LAT`, `LON`), separates Monsoon (June–September) vs. Non-Monsoon "
+            "rainfall, scales aquifer recharge, and re-runs the leakage-free **Random Forest Risk Classifier**."
+        )
+
+        s_col1, s_col2, s_col3 = st.columns([1.8, 1.0, 1.2])
+        with s_col1:
+            sync_state = st.selectbox(
+                "Select State / UT to Sync with Satellite Rainfall",
+                options=sorted(df["STATE"].dropna().unique().tolist()),
+                index=sorted(df["STATE"].dropna().unique().tolist()).index("Uttar Pradesh")
+                if "Uttar Pradesh" in df["STATE"].values
+                else 0,
+            )
+        with s_col2:
+            sync_year = st.selectbox(
+                "Observation Year",
+                options=[2025, 2024, 2023, 2022],
+                index=1,
+            )
+        with s_col3:
+            max_dists = st.number_input(
+                "Max Districts per Batch",
+                min_value=5,
+                max_value=75,
+                value=15,
+                step=5,
+            )
+
+        if st.button(
+            f"🛰️ Sync {sync_state} Districts with {sync_year} Satellite Rainfall & Apply to Portal",
+            type="primary",
+            width="stretch",
+        ):
+            with st.spinner(f"Fetching {sync_year} satellite precipitation for {sync_state} & running Random Forest inference..."):
+                state_sub = df[df["STATE"] == sync_state].head(int(max_dists)).copy()
+                _, summary_df = sync_state_or_subset_with_live_rainfall(
+                    state_sub,
+                    model=model,
+                    state_name=sync_state,
+                    year=int(sync_year),
+                    max_api_districts=int(max_dists),
+                )
+                # Merge updated rows back into full active dataframe so the whole portal updates
+                updated_full = df.copy()
+                for idx in state_sub.index:
+                    _, updated_row = simulate_district_with_live_rainfall(
+                        updated_full.loc[idx],
+                        model=model,
+                        year=int(sync_year),
+                    )
+                    updated_full.loc[idx] = updated_row
+
+                st.session_state["active_df"] = updated_full
+                st.session_state["active_dataset_label"] = (
+                    f"CGWB + {sync_year} Open-Meteo Satellite Sync ({sync_state}, {len(summary_df)} districts updated)"
+                )
+                st.session_state["last_sync_summary"] = summary_df
+                st.session_state["last_sync_state"] = sync_state
+                df = updated_full
+
+            st.success(
+                f"Successfully synced **{len(summary_df)} districts in {sync_state}** with **{sync_year}** satellite precipitation! "
+                "The Main Dashboard, Map, and AI Assistant now use these live-updated hydrological metrics."
+            )
+
+        if "last_sync_summary" in st.session_state and not st.session_state["last_sync_summary"].empty:
+            sum_df = st.session_state["last_sync_summary"]
+            synced_st = st.session_state.get("last_sync_state", sync_state)
+            st.markdown(f"#### Satellite Rainfall & ML Risk Comparison — **{synced_st}**")
+            st.dataframe(sum_df, hide_index=True, width="stretch")
+
+            st.download_button(
+                label=f"📥 Download {synced_st} Satellite-Synced Assessment (.csv)",
+                data=sum_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"INGRES_Satellite_Synced_{synced_st}_{sync_year}.csv".replace(" ", "_"),
+                mime="text/csv",
+            )
+
+            st.markdown(f"#### Updated Region Boundary Map for **{synced_st}** (Click any region for pop-up)")
+            render_legend_strip()
+            fig_sync_map = build_india_risk_map(
+                df=df,
+                geojson_data=geojson_data,
+                selected_state=synced_st,
+                only_color_selected=True,
+            )
+            sync_map_evt = st.plotly_chart(
+                fig_sync_map,
+                use_container_width=True,
+                key="dynamic_sync_india_map",
+                on_select="rerun",
+                selection_mode=("points",),
+                config={"displayModeBar": True, "scrollZoom": True},
+            )
+            handle_map_click_event(sync_map_evt, "dynamic_sync")
+
+    with dyn_tab2:
+        st.subheader("Upload Custom INGRES / CGWB CSV or Excel File (`.csv`, `.xlsx`)")
+        st.caption(
+            "Drop any CSV or Excel workbook exported from [ingres.iith.ac.in](https://ingres.iith.ac.in) or "
+            "[data.gov.in](https://www.data.gov.in). Our **Smart Column Harmonizer** automatically maps raw government column "
+            "headers, imputes optional fields, runs batch **Random Forest Risk Classification**, attaches India district "
+            "polygon coordinates, and switches the entire web portal to your uploaded dataset."
+        )
+
+        dl_col1, dl_col2 = st.columns(2)
+        with dl_col1:
+            sample_template_df = df_base[
+                ["STATE", "DISTRICT"] + NUMERICAL_FEATURES + [STAGE_COLUMN]
+            ].head(25)
+            st.download_button(
+                label="📄 Download Sample CGWB Upload Template (25 Districts .csv)",
+                data=sample_template_df.to_csv(index=False).encode("utf-8"),
+                file_name="CGWB_INGRES_Upload_Template.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+        with dl_col2:
+            st.download_button(
+                label=f"📥 Export Full Active Dataset ({len(df)} Districts .csv)",
+                data=df.to_csv(index=False).encode("utf-8"),
+                file_name="INGRES_Active_Groundwater_Dataset.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+
+        uploaded_file = st.file_uploader(
+            "Choose a CSV or Excel file (.csv, .xlsx)",
+            type=["csv", "xlsx", "xls"],
+        )
+
+        if uploaded_file is not None:
+            try:
+                harmonized_df, diag = harmonize_uploaded_dataset(
+                    file_bytes=uploaded_file.getvalue(),
+                    filename=uploaded_file.name,
+                    reference_df=df_base,
+                    model=model,
+                    geojson_data=geojson_data,
+                )
+                st.success(
+                    f"✅ Ingested & harmonized **{diag['rows_ingested']} districts** across **{diag['states_covered']} states/UTs** "
+                    f"from `{diag['filename']}` ({diag['target_derivation']})."
+                )
+                st.markdown(
+                    f"""
+                    <div class="kpi-grid">
+                        <div class="kpi-card">
+                            <div class="kpi-label">Rows Ingested</div>
+                            <div class="kpi-value">{diag['rows_ingested']}</div>
+                            <div class="kpi-sub">Across {diag['states_covered']} States/UTs</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label">Mapped Schema Columns</div>
+                            <div class="kpi-value">{diag['mapped_columns']}</div>
+                            <div class="kpi-sub">Imputed: {diag['imputed_features']}</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label">ML Batch Inference</div>
+                            <div class="kpi-value">100% Complete</div>
+                            <div class="kpi-sub">Random Forest Classifier</div>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                st.dataframe(
+                    harmonized_df[
+                        [
+                            "STATE",
+                            "DISTRICT",
+                            TARGET_COLUMN,
+                            "ML_Predicted_Risk",
+                            "ML_Confidence_pct",
+                            STAGE_COLUMN,
+                            "Rainfall_mm",
+                            "Extraction_Irrigation_ham",
+                            "Extraction_Domestic_ham",
+                        ]
+                    ].head(50),
+                    hide_index=True,
+                    width="stretch",
+                )
+
+                if st.button(
+                    f"✅ Activate Uploaded Dataset ({len(harmonized_df)} Districts) Across Entire Portal",
+                    type="primary",
+                    width="stretch",
+                ):
+                    st.session_state["active_df"] = harmonized_df
+                    st.session_state["active_dataset_label"] = f"Custom Upload: {uploaded_file.name} ({len(harmonized_df)} Districts)"
+                    st.rerun()
+
+            except Exception as up_err:
+                st.error(f"**Could not parse uploaded dataset:** {up_err}")
 
 st.divider()
 st.caption(

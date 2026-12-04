@@ -36,13 +36,20 @@ load_dotenv(ENV_FILE_PATH, override=True)
 
 
 def get_configured_api_key(session_key: Optional[str] = None) -> str:
-    """Return GEMINI_API_KEY from session override or .env without printing its value."""
+    """Return GEMINI_API_KEY from session override, Streamlit secrets, or .env without printing its value."""
     if session_key and session_key.strip():
         return session_key.strip()
     load_dotenv(ENV_FILE_PATH, override=True)
     val = os.environ.get("GEMINI_API_KEY", "").strip()
     if val and val != "your_gemini_api_key_here":
         return val
+    try:
+        import streamlit as st
+        sec_val = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        if sec_val and sec_val != "your_gemini_api_key_here":
+            return sec_val
+    except Exception:
+        pass
     return ""
 
 
