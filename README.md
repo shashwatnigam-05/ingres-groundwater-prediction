@@ -36,16 +36,36 @@ To build a genuinely useful policy tool without target leakage:
 
 ---
 
+## Key System Capabilities
+
+1. **Leakage-Free Multi-Class ML Pipeline (`src/model.py`, `src/preprocessing.py`):**
+   - Benchmarks **Random Forest** (`85.23%` test accuracy, `0.840` weighted F1, `81.80%` 5-fold CV accuracy), **Extra Trees**, **Gradient Boosting**, and **Logistic Regression** with fold-safe `IQRClipper` outlier clipping and `GroupKFold` unseen-state spatial evaluation (`76.30%`).
+2. **Interactive 726-District India Political & Boundary Map (`src/india_map.py`):**
+   - Renders official district polygon boundaries over OpenStreetMap / Carto political tiles where only active/selected dataset regions are colored (`Safe` = Blue, `Semi-Critical` = Yellow, `Critical` = Orange, `Over-Exploited` = Red, `No Data` = Grey). Clicking any region opens an interactive modal pop-up (`@st.dialog`).
+3. **Per-District Explainable AI (XAI) & Counterfactual "Path-to-Safe" Optimizer (`src/explainability.py`):**
+   - Computes local marginal feature attributions (in percentage points vs. the national Safe-district benchmark) explaining *why* a district is classified into its risk tier.
+   - Automatically searches over 3 actionable policy pathways (Precision Irrigation Reform, Multi-Sector Draft Cap, and Managed Aquifer Recharge +25% Expansion) to find the minimum intervention needed to transition stressed districts to `Safe`, with 1-click downloadable Executive Policy Briefs (`.md`).
+4. **Dynamic Dataset Engine & Live Satellite Rainfall Sync (`src/dynamic_data.py`):**
+   - **Live Open-Meteo Satellite Precipitation API Sync:** Queries actual annual and monsoon (Jun–Sep) precipitation (`mm`) at each district's exact coordinates (`LAT`, `LON`), scales aquifer recharge, and re-evaluates the Random Forest classifier in real time.
+   - **Custom CGWB / INGRES CSV & Excel Uploader:** Automatically harmonizes raw column headers from `ingres.iith.ac.in` or `data.gov.in`, runs batch ML classification, attaches GeoJSON coordinates, and updates the entire portal dynamically.
+5. **Grounded AI Groundwater & Policy Assistant (`src/chatbot.py`):**
+   - Hybrid deterministic retrieval + live Random Forest `predict_proba` simulation + LLM synthesis with automatic map focus synchronization.
+
+---
+
 ## Project Structure
 
 ```text
 ingres-groundwater-prediction/
+├── .github/workflows/
+│   └── ci.yml                     # Automated GitHub Actions Pytest CI workflow
 ├── .streamlit/
 │   └── config.toml                # Warm editorial stone & forest-green theme
 ├── assets/
 │   └── favicon.svg                # Custom SVG droplet favicon
 ├── data/
-│   └── INGRES_Averaged_Groundwater_Dataset.csv
+│   ├── INGRES_Averaged_Groundwater_Dataset.csv
+│   └── india_districts.geojson    # 726-district India GIS polygon boundaries
 ├── results/
 │   ├── model_results.csv          # Hold-out, 5-Fold Stratified CV & Unseen-State GroupCV metrics
 │   ├── feature_importance.csv     # Aggregated Random Forest feature importances
@@ -56,10 +76,14 @@ ingres-groundwater-prediction/
 │   ├── preprocessing.py           # Target derivation, leakage removal & IQRClipper transformer
 │   ├── model.py                   # Pipeline builder, multi-model CV & training entrypoint
 │   ├── predict.py                 # Interactive CLI risk classifier with probability output
+│   ├── india_map.py               # Plotly MapLibre district boundary map & coordinate resolver
+│   ├── dynamic_data.py            # Open-Meteo satellite rainfall sync & CSV/Excel schema harmonizer
+│   ├── explainability.py          # Local Explainable AI (XAI) & counterfactual Path-to-Safe optimizer
+│   ├── chatbot.py                 # Grounded NL-to-ML policy assistant & What-If simulator
 │   └── visualization.py           # Generates compressed editorial charts in results/
 ├── tests/
-│   └── test_preprocessing.py      # Pytest suite verifying zero leakage & in-fold clipping
-├── app.py                         # Responsive Streamlit web app
+│   └── test_preprocessing.py      # Pytest suite verifying preprocessing, map, XAI, dynamic sync & chatbot
+├── app.py                         # Multi-page Streamlit web portal
 ├── train.py                       # CLI wrapper for src.model
 └── predict.py                     # CLI wrapper for src.predict
 ```

@@ -143,11 +143,14 @@ def test_india_map_colors_and_no_data_handling(synthetic_csv):
     assert "No Dataset Info (Grey/White)" in trace_names
 
 
-def test_chatbot_district_profile_and_what_if():
+def test_chatbot_district_profile_and_what_if(monkeypatch):
     import joblib
     from src.chatbot import answer_groundwater_query
     from src.india_map import attach_district_coordinates, load_india_geojson
     from src.preprocessing import PROJECT_ROOT, load_raw_dataset
+
+    # Keep unit tests deterministic and offline regardless of local .env keys
+    monkeypatch.setattr("src.chatbot.get_configured_api_key", lambda *a, **k: "")
 
     model_path = PROJECT_ROOT / "results" / "groundwater_random_forest.pkl"
     if not model_path.exists():
@@ -173,3 +176,91 @@ def test_chatbot_district_profile_and_what_if():
     r3 = answer_groundwater_query("Compare Lucknow and Jaipur", df, model)
     assert "Lucknow" in r3.text and "Jaipur" in r3.text
     assert r3.table is not None
+
+
+def test_dynamic_data_harmonizer_and_live_rainfall_simulation():
+    import joblib
+    from src.dynamic_data import (
+        harmonize_uploaded_dataset,
+        simulate_district_with_live_rainfall,
+    )
+    from src.india_map import attach_district_coordinates, load_india_geojson
+    from src.preprocessing import PROJECT_ROOT, load_raw_dataset
+
+    model_path = PROJECT_ROOT / "results" / "groundwater_random_forest.pkl"
+    if not model_path.exists():
+        pytest.skip("Trained model not present.")
+
+    model = joblib.load(model_path)
+    geojson = load_india_geojson()
+    df_ref = attach_district_coordinates(load_raw_dataset(), geojson)
+
+    # 1. Test live rainfall simulation with an explicit override rainfall
+    lucknow_row = df_ref[(df_ref["STATE"] == "Uttar Pradesh") & (df_ref["DISTRICT"] == "Lucknow")].iloc[0]
+    sync_res, updated_row = simulate_district_with_live_rainfall(
+        lucknow_row,
+        model=model,
+        year=2024,
+        override_rainfall_mm=1350.0,
+    )
+    assert sync_res.district == "Lucknow"
+    assert sync_res.live_rainfall_mm == 1350.0
+    assert updated_row["Rainfall_mm"] == 1350.0
+    assert sync_res.live_ml_tier in RISK_CATEGORIES
+
+    # 2. Test Smart Column Harmonizer with raw CGWB-style column aliases and unlabeled rows
+    raw_upload_csv = (
+        "State Name,District Name,Annual Rainfall (mm),Command Area (ha),Total Recharge Worthy Area (ha),"
+        "Irrigation Extraction,Domestic Extraction\n"
+        "Uttar Pradesh,Lucknow,980.0,51000.0,248000.0,32000.0,15000.0\n"
+        "Rajasthan,Jaipur,540.0,12000.0,950000.0,78000.0,18000.0\n"
+    ).encode("utf-8")
+
+    harm_df, diag = harmonize_uploaded_dataset(
+        file_bytes=raw_upload_csv,
+        filename="custom_cgwb_report.csv",
+        reference_df=df_ref,
+        model=model,
+        geojson_data=geojson,
+    )
+    assert len(harm_df) == 2
+    assert diag["rows_ingested"] == "2"
+    assert "ML_Predicted_Risk" in harm_df.columns
+    assert set(harm_df[TARGET_COLUMN].unique()).issubset(set(RISK_CATEGORIES))
+    assert "LAT" in harm_df.columns and "LON" in harm_df.columns
+
+
+def test_explainability_and_path_to_safe_optimizer():
+    import joblib
+    from src.explainability import (
+        build_local_explanation_chart,
+        compute_local_feature_attribution,
+        generate_district_policy_brief_md,
+        optimize_path_to_safe,
+    )
+    from src.india_map import attach_district_coordinates, load_india_geojson
+    from src.preprocessing import PROJECT_ROOT, load_raw_dataset
+
+    model_path = PROJECT_ROOT / "results" / "groundwater_random_forest.pkl"
+    if not model_path.exists():
+        pytest.skip("Trained model not present.")
+
+    model = joblib.load(model_path)
+    df_ref = attach_district_coordinates(load_raw_dataset(), load_india_geojson())
+    jaipur_row = df_ref[(df_ref["STATE"] == "Rajasthan") & (df_ref["DISTRICT"] == "Jaipur")].iloc[0]
+
+    attr_df, pred_cls, conf_pct = compute_local_feature_attribution(jaipur_row, df_ref, model)
+    assert len(attr_df) == 9
+    assert pred_cls in RISK_CATEGORIES
+    assert 0.0 <= conf_pct <= 100.0
+
+    chart = build_local_explanation_chart(attr_df, "Jaipur", pred_cls)
+    assert len(chart.data) == 1
+
+    pathways = optimize_path_to_safe(jaipur_row, model)
+    assert len(pathways) >= 3
+
+    brief = generate_district_policy_brief_md(jaipur_row, attr_df, pathways, pred_cls, conf_pct)
+    assert "Jaipur, Rajasthan" in brief
+    assert "Local Explainable AI (XAI)" in brief
+    assert "Path-to-Safe" in brief
